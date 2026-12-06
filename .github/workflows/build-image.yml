@@ -265,8 +265,8 @@ jobs:
       - name: 生成更新说明
         run: |
           # 固定信息 + 上一个 MSM8916-* tag 到 HEAD 的提交标题。
-          # heredoc 不带引号才能做 ${{ }} 与变量替换，代价是反引号会被 shell
-          # 当命令替换执行，所以写 \`root=\` 这种必须转义（INFO.txt 踩过）。
+          # heredoc 不加引号才能让下面的 inputs/needs 表达式被替换，
+          # 代价是反引号会被 shell 当命令替换，所以 \`root=\` 必须转义。
           cat > out/RELEASE-NOTES.md <<EOF
           MSM8916 系列的 Debian / Ubuntu 服务器镜像 · **Ninethree** 构建。
 
