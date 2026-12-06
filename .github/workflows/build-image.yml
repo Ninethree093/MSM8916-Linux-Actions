@@ -213,7 +213,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      # 要生成「本次更新」，必须能读到历史提交和旧 tag —— 默认的浅克隆（depth=1）
+      # 既没有 tag 也没有 log，changelog 会永远是空。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: 取全部镜像
         uses: actions/download-artifact@v4
@@ -258,6 +262,49 @@ jobs:
           ( cd out && sha256sum *.img.zst *.INFO.txt $(ls boot-*.img 2>/dev/null) > ALL-SHA256SUMS )
           cat out/ALL-SHA256SUMS
 
+      - name: 生成更新说明
+        run: |
+          # 固定信息 + 上一个 MSM8916-* tag 到 HEAD 的提交标题。
+          # heredoc 不带引号才能做 ${{ }} 与变量替换，代价是反引号会被 shell
+          # 当命令替换执行，所以写 \`root=\` 这种必须转义（INFO.txt 踩过）。
+          cat > out/RELEASE-NOTES.md <<EOF
+          MSM8916 系列的 Debian / Ubuntu 服务器镜像 · **Ninethree** 构建。
+
+          - 内核：mainline ${{ inputs.kver_major }}.x（kernel.org 官方源码 + 本仓库自维护的设备树）
+          - 发行版：${{ needs.setup.outputs.distro_labels }}（${{ needs.setup.outputs.distro_tags }}）
+          - 机型：${{ inputs.device }}
+          - 引导：lk2nd，\`root=\` 用文件系统 UUID，与分区号无关
+
+          ### 本次更新
+
+          EOF
+
+          PREV="$(git describe --tags --abbrev=0 --match 'MSM8916-*' 2>/dev/null || true)"
+          if [ -n "$PREV" ]; then
+            echo "> 对比 \`$PREV\` 以来的提交。" >> out/RELEASE-NOTES.md
+            RANGE="$PREV..HEAD"
+          else
+            echo "> 首发版本，列出全部提交。" >> out/RELEASE-NOTES.md
+            RANGE="HEAD"
+          fi
+          echo >> out/RELEASE-NOTES.md
+
+          n=$(git log --no-merges --oneline "$RANGE" | wc -l)
+          if [ "$n" -eq 0 ]; then
+            echo "- 无代码变更（本次是同一提交的重跑构建）" >> out/RELEASE-NOTES.md
+          else
+            git log --no-merges --pretty=format:'- %s' --max-count=40 "$RANGE" >> out/RELEASE-NOTES.md
+            echo >> out/RELEASE-NOTES.md
+          fi
+
+          cat >> out/RELEASE-NOTES.md <<EOF
+
+          每个镜像都配了 \`.sha256\` 和 \`.INFO.txt\`（含刷机步骤和默认账号）。
+          EOF
+
+          echo "== RELEASE-NOTES.md =="
+          cat out/RELEASE-NOTES.md
+
       - name: 发布
         if: steps.pack.outputs.count != '0'
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd  # v1.21.0
@@ -268,15 +315,9 @@ jobs:
           # 整串要加引号：否则 " #" 之后会被 YAML 当成注释，
           # 标题会变成「… · Ninethree 构建」，#1 丢失（#1 实测踩到）
           name: "MSM8916 ${{ needs.setup.outputs.distro_labels }} · Ninethree 构建 #${{ github.run_number }}"
-          body: |
-            MSM8916 系列的 Debian / Ubuntu 服务器镜像 · **Ninethree** 构建。
-
-            - 内核：mainline ${{ inputs.kver_major }}.x（kernel.org 官方源码 + 本仓库自维护的 8 份设备树）
-            - 发行版：${{ needs.setup.outputs.distro_labels }}（${{ needs.setup.outputs.distro_tags }}）
-            - 机型：${{ inputs.device }}
-            - 引导：lk2nd，`root=` 用文件系统 UUID，与分区号无关
-
-            每个镜像都配了 `.sha256` 和 `.INFO.txt`（含刷机步骤和默认账号）。
+          # 说明文件由上一步生成：固定信息在前，自动变更列表在后。
+          # 用 bodyFile 而不是 body，两者不能同时给。
+          bodyFile: out/RELEASE-NOTES.md
           artifacts: out/**/*
           artifactErrorsFailBuild: true
           draft: false
