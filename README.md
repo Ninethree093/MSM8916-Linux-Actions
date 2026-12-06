@@ -10,19 +10,19 @@ bootstrap 的定制系统。
 - USB 网卡 `192.168.100.1` + USB 串口，插上就能 SSH，网络坏了串口兜底
 - USB 主机模式：接网卡当有线网关
 - WiFi 热点 + NAT，客户端可直接上网
-- Docker + 三个国内镜像加速、Cockpit 中文面板、DPanel
-- 12 个常用服务预装、默认不自启，`svc up <名字>` 开
+- Docker（三个国内加速）、Cockpit 中文面板、DPanel 容器面板
+- 12 个常用服务预装，默认不自启，`svc up <名字>` 开
 - 磁盘自动扩容、zram 交换、外接存储自动挂载
 
 ## 目标发行版
 
-| 发行版 | suite | 说明 |
+| 发行版 | suite | 版本 |
 | --- | --- | --- |
 | Debian 13 | `trixie` | 当前 stable |
 | Ubuntu 26.04.1 LTS | `resolute` | LTS |
 
-跟随上游稳定版的更新由 `Update_upstream_release` 工作流负责：探测到新版且
-所有 apt 源就绪后，自动改 `config/distros.conf`。
+跟随上游稳定版的更新由 `Update_upstream_release` 工作流负责：探测到新版且所有 apt
+源就绪后，自动改 `config/distros.conf`。
 
 ## 刷机
 
@@ -58,21 +58,66 @@ ssh root@192.168.100.1
 引导层（lk1st / lk2nd）在 boot / aboot 分区，**重刷 rootfs 不会动到它**，
 刷完起不来还能再进 fastboot。`root=` 用文件系统 UUID，与分区号无关。
 
-## 账号与地址
+## 账号、地址与预装软件
 
-| 项 | 值 |
-| --- | --- |
-| USB 网卡（设备模式） | 设备 `192.168.100.1`，宿主 DHCP 拿 `192.168.100.10~100` |
-| WiFi 热点 | `192.168.101.1`，SSID `MSM8916-Ninethree`，密码 `12345678` |
-| 系统账号 | `root` / `12345678`，`user` / `12345678`（带 sudo） |
-| Cockpit | `https://<设备IP>:90` |
-| DPanel | `http://<设备IP>:8807` |
-| fn-knock | `http://<设备IP>:7991` |
-| USB 串口 | 电脑上一个 COM 口，波特率随意 |
+系统账号与网络入口：
 
-首次登录后改密码（`passwd`）。Windows 第一次插上要手动装一次 RNDIS 驱动
-（设备管理器 → 更新驱动 → 从列表选取 → 网络适配器 → Microsoft →
-「基于远程 NDIS 的 Internet 共享设备」）。
+| 项 | 地址 | 账号 / 说明 |
+| --- | --- | --- |
+| 系统账号 | `ssh root@192.168.100.1` | `root` / `12345678`、`user` / `12345678`（带 sudo），首次登录 `passwd` 改 |
+| USB 网卡 | 设备 `192.168.100.1` | 电脑从 `192.168.100.10-254` 取地址，插上约 30 秒出现 |
+| WiFi 热点 | SSID `MSM8916-Ninethree`，`192.168.101.1` | 密码同系统账号，客户端 `192.168.101.10-100` |
+| USB 串口 | 电脑上一个 COM 口 | 波特率随意，网络坏了兜底 |
+| USB 主机模式 | 从路由器 DHCP 取地址 | `usb-mode host` 切过去 |
+
+面板与服务（不写端口前缀的地址均为 `http://<设备IP>:端口`）：
+
+| 服务 | 地址 / 命令 | 开关 / 账号 |
+| --- | --- | --- |
+| Cockpit | `https://<设备IP>:90` | 常驻，自签证书点「继续访问」；账号 root |
+| DPanel | `:8807` | `dpanel up / down / logs / update` |
+| SimAdmin | `:3000` | `svc up simadmin`，SIM / 短信 / DDNS |
+| fn-knock | `:7991` | `svc up fn-knock`，安全网关 |
+| Samba | `\\<设备IP>\share` | `svc up samba`，`user` 账号，共享 `/srv/files` |
+| dufs | `:5050` | `svc up dufs`，`admin`，支持 WebDAV |
+| FileBrowser | `:8081` | `svc up filebrowser`，`admin`，首次密码看日志 |
+| AriaNg + aria2 | `:6801`（RPC `:6800`） | `svc up aria2`，密钥在 `/etc/aria2/aria2.conf` |
+| qBittorrent | `:8082` | `svc up qbittorrent`，首次密码看日志 |
+| Syncthing | `:8384` | `svc up syncthing`，目录 `/var/lib/syncthing` |
+| Typecho | `:8083` | `svc up typecho`，首次打开是安装向导，选 SQLite |
+| mihomo | `:9090/ui`（代理 `7890`） | `svc up mihomo`，secret 在 `/etc/mihomo/config.yaml` |
+| Cloudflare Tunnel | 无面板 | `svc up cloudflared`，token 在 `/etc/cloudflared/tunnel.env` |
+| frpc | 无面板 | `svc up frpc`，配置 `/etc/frp/frpc.toml` |
+| Docker | `docker` / `docker compose` | 开机自启，日志单文件 10MB、最多 2 份 |
+
+Cockpit 侧栏另有六页自写工具：应用、文件搜索、端口、Docker、温度、网络唤醒。
+
+### `svc`
+
+服务默认全部不自启，`svc up` 启动并设为自启，`svc down` 停止并取消。
+
+```sh
+svc list              # 状态 / 自启 / 端口 / 说明
+svc up qbittorrent    # 简写 svc up qb
+svc down qbittorrent
+svc where dufs        # 程序 / 配置 / 数据 路径
+svc open filebrowser  # 访问地址与初始账号
+svc logs mihomo       # 跟日志
+```
+
+`typecho` 由 nginx + php-fpm 组成，`svc up/down` 只动 php-fpm，nginx 一直开着。
+
+### 自己的命令
+
+```sh
+temp                            # 六路温度
+wol add nas AA:BB:CC:DD:EE:FF   # 保存唤醒目标；wol nas 发包
+fw status / on / keep / off     # 可选防火墙，默认关，90 秒不 keep 自动回滚
+usb-mode host / device          # 切主机 / 回设备模式
+wifi-mode ap / client           # 开热点 / 关热点改用 nmtui 连路由器
+msm8916-backup / -restore       # 重刷前后搬状态
+msm8916-help                    # 设备内使用说明
+```
 
 ## USB 主机模式
 
@@ -102,44 +147,10 @@ systemctl restart wifi-ap
 wifi-mode client                   # 关热点，改用 nmtui 连路由器
 ```
 
-下行约 24~35 Mbps、上行约 48~59 Mbps。40MHz 用不了，别加 `ht_capab=[HT40-]`。
+实测下行 24-35 Mbps、上行 48-59 Mbps（单次测速波动较大，同一手机同一位置）。
+链路本身到 MCS7 / 72 Mbps。40MHz 用不了，别加 `ht_capab=[HT40-]`。
 
-## 预装软件
-
-| 软件 | 地址 / 命令 | 说明 |
-| --- | --- | --- |
-| Cockpit | `:90` | 系统 / 网络 / 存储 / 文件 + 应用、文件搜索、端口、Docker、温度、网络唤醒六页 |
-| DPanel | `:8807` | 容器面板，`dpanel up/down/logs/update` |
-| fn-knock | `:7991` | 安全网关，`svc up fn-knock` |
-| Docker | `docker` / `docker compose` | 开机自启，日志 10MB×2 |
-| Samba | `\\<设备IP>\share` | 账号 `user` / `12345678`，共享 `/srv/files` |
-| AriaNg + aria2 | `:6801` | RPC `:6800`，密钥在 `/etc/aria2/aria2.conf` |
-| qBittorrent | `:8082` | 首次密码在日志里 |
-| Syncthing | `:8384` | 目录 `/var/lib/syncthing` |
-| FileBrowser | `:8081` | 用户 `admin`，首次密码见日志 |
-| dufs | `:5050` | `admin` / `12345678`，支持 WebDAV |
-| Typecho | `:8083` | 首次打开是安装向导，选 SQLite |
-| Cloudflare Tunnel | — | token 在 `/etc/cloudflared/tunnel.env` |
-| frpc | — | 配置 `/etc/frp/frpc.toml` |
-| mihomo | `:9090/ui` | 代理 7890，secret 在 `/etc/mihomo/config.yaml` |
-| SimAdmin | `:3000` | SIM / 短信 / DDNS |
-
-### `svc`
-
-服务默认全部不自启，`svc up` 启动并设为自启，`svc down` 停止并取消。
-
-```sh
-svc list              # 状态 / 自启 / 端口 / 说明
-svc up qbittorrent    # 简写 svc up qb
-svc down qbittorrent
-svc where dufs        # 程序 / 配置 / 数据 路径
-svc open filebrowser  # 访问地址与初始账号
-svc logs mihomo       # 跟日志
-```
-
-`typecho` 的 `svc up/down` 只动 php-fpm，nginx 一直开着（AriaNg 也挂在上面）。
-
-### 外接存储
+## 外接存储
 
 U 盘、移动硬盘、SD 卡插上自动挂，拔掉自动卸（需 `usb-mode host`）。
 
@@ -149,16 +160,6 @@ U 盘、移动硬盘、SD 卡插上自动挂，拔掉自动卸（需 `usb-mode h
 | `/srv/files/usb-<卷标>` | 同一份内容，dufs / Samba / FileBrowser 直接访问 |
 
 支持 vfat / exfat / NTFS / ext4 / xfs / btrfs / f2fs / iso9660，中文名正常。
-
-### 其它命令
-
-```sh
-temp                            # 六路温度
-wol add nas AA:BB:CC:DD:EE:FF   # 保存唤醒目标；wol nas 发包
-fw status / on / keep / off     # 可选防火墙，默认关，90 秒不回滚
-msm8916-help                    # 设备内使用说明
-msm8916-backup / -restore       # 重刷前后搬状态
-```
 
 ## 4G / 插卡
 
@@ -213,21 +214,22 @@ scp WCNSS_qcom_wlan_nv.bin root@192.168.100.1:/lib/firmware/wlan/prima/
 
 Actions 页面上两个对称入口，输入相同（机型 / 内核系列 / 是否发布 / 构建机）：
 
-| 入口 | 文件 |
-| --- | --- |
-| `Build_MSM8916_Debian` | `build-debian.yml` |
-| `Build_MSM8916_Ubuntu` | `build-ubuntu.yml` |
-| `Update_upstream_release` | `update-upstream.yml` |
-| （内部） | `build-image.yml`，只被前两个调用 |
+| 入口 | 文件 | 说明 |
+| --- | --- | --- |
+| `Build_MSM8916_Debian` | `build-debian.yml` | 固定 distro=debian |
+| `Build_MSM8916_Ubuntu` | `build-ubuntu.yml` | 固定 distro=ubuntu |
+| `Update_upstream_release` | `update-upstream.yml` | 每周探测上游稳定版，不编译 |
+
+构建逻辑只有一份，在 `build-image.yml` 里（`workflow_call` 复用），两个入口不直接跑它。
 
 想同时出两个发行版就分别点两次，会并行跑。发布产物带 `Debian13` / `Ubuntu2604`
-前缀，如 `MSM8916-Debian13-37`。
+前缀，如 `MSM8916-Debian13-37`、`MSM8916-Ubuntu2604-12`。
 
 13 个机型对应 8 份设备树，列表在 `config/devices.conf`，设备树在 `dts/`。
 
 ## 已知限制
 
-- **WiFi 下行 24~35 Mbps、上行 48~59 Mbps**：AP 模式没有发送帧聚合，要跑满用 USB 网卡
+- **WiFi 下行 24-35 Mbps、上行 48-59 Mbps**：AP 模式没有发送帧聚合，要跑满用 USB 网卡
 - **4G 用不了**：本机 aboot 屏蔽了 modem；换未屏蔽机型 + 自备基带固件，步骤见「4G / 插卡」
 - **USB 取电**：拔掉即断电，无电池，不能被 WOL 唤醒
 - **内存 464MB**：qBittorrent、FileBrowser、mihomo 别长期同时开
