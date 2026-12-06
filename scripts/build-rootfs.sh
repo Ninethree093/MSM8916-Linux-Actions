@@ -558,12 +558,26 @@ done
 sh_bad=0
 for f in $(find "$OUT/usr/local/bin" "$OUT/usr/local/sbin" -type f 2>/dev/null); do
     head -1 "$f" 2>/dev/null | grep -q '^#!.*sh' || continue
-    if ! sh -n "$f" 2>/tmp/shn.err; then
-        echo "::error::$f 语法错误：$(head -2 /tmp/shn.err | tr '\n' ' ')"
-        sh_bad=$((sh_bad+1))
+    # 按 shebang 选解释器。以前一律用 `sh -n`，而宿主的 sh 是 dash —— bash 脚本里的
+    # 数组、进程替换、`+=` 全被当成语法错误，构建直接红在第 5 步（#34/#9 就是这么挂的）。
+    if head -1 "$f" | grep -q 'bash'; then
+        if ! bash -n "$f" 2>/tmp/shn.err; then
+            echo "::error::$f 语法错误（bash）：$(head -2 /tmp/shn.err | tr '\n' ' ')"
+            sh_bad=$((sh_bad+1))
+        fi
+    else
+        if ! sh -n "$f" 2>/tmp/shn.err; then
+            echo "::error::$f 语法错误（sh）：$(head -2 /tmp/shn.err | tr '\n' ' ')"
+            sh_bad=$((sh_bad+1))
+        fi
     fi
 done
 [ "$sh_bad" -eq 0 ] || exit 1
+# 既然有 bash 脚本，目标 rootfs 里就必须真有 bash（essential 包，理论上必在）
+if [ -n "$(grep -rl '^#!/bin/bash' "$OUT/usr/local/bin" "$OUT/usr/local/sbin" 2>/dev/null)" ] \
+   && [ ! -x "$OUT/bin/bash" ]; then
+    echo "::error::overlay 里有 #!/bin/bash 脚本，但 rootfs 没有 /bin/bash"; exit 1
+fi
 echo "  ✓ 无 CR，脚本语法正常"
 
 # 函数名不能和系统命令重名。
