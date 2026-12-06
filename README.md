@@ -131,6 +131,18 @@ publish 全部成功才发版（残次品比没有更糟），每个镜像配 .s
 
 ## 刷机
 
+设备跑着系统时它只是一台普通 Linux，**fastboot 在引导层里**，得先让它带参数重启：
+
+```sh
+# 0) 切到 fastboot（在设备上执行；也可以从电脑 ssh 过去发这一条）
+systemctl reboot --reboot-argument=bootloader
+fastboot devices            # 看到序列号才算进去，网卡和 SSH 这时都断了
+```
+
+> 不用装 adbd、也不用 `adb reboot bootloader`——那条命令本质就是把 `bootloader`
+> 这个参数交给 `reboot(2)`，和上面一条完全等价，adbd 只是远程递话的通道。
+> 需要 systemd ≥ 255（Debian 13 是 257、Ubuntu 26.04 是 259，都满足）。
+
 ```sh
 # 1) 引导器只需刷一次
 fastboot flash boot lk2nd.img
@@ -142,6 +154,10 @@ fastboot flash rootfs msm8916-debian-trixie-jz02v10.img
 # 3) 重启后约 30 秒，电脑上出现新网卡
 ssh root@192.168.100.1      # root / 12345678，或 user / 12345678（有 sudo）
 ```
+
+> 本机实刷的引导层是 **lk1st**（`aboot.bin` 进 `aboot` 分区），`fastboot getvar product`
+> 返回 `LK1ST_MSM8916`；lk2nd 是同一套代码的「二级引导」形态，fastboot 接口一致。
+> 两者都驻留在 boot/aboot 分区，**重刷 rootfs 不会动到它们**，所以刷完起不来还能再进 fastboot。
 
 `root=` 用的是**文件系统 UUID**，不是 `/dev/mmcblk0pN`——各机型的 GPT 分区号并不统一，
 硬编码分区号会把镜像绑死在某一份 GPT 上。
