@@ -15,7 +15,7 @@ set -euo pipefail
 : "${OUT:?需要 OUT}"
 : "${MIRROR:?需要 MIRROR}"
 PKG="${1:?需要包名}"
-SUITE="${2:-trixie-backports}"
+SUITE="${2:?需要 suite，例如 trixie-backports}"
 ARCH="${ARCH:-arm64}"
 
 TMP=$(mktemp -d)

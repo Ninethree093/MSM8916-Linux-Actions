@@ -1,0 +1,97 @@
+#!/bin/bash
+# msm8916-restore —— 把 msm8916-backup 的包还原到刚刷好的系统上
+#
+#   msm8916-restore /media/sda1/msm8916-state-xxx.tar.zst
+#   msm8916-restore xxx.tar.zst --no-apt   # 离线：只还原文件，不动软件包
+#
+# 做四件事：校验包 → 备份当前 /etc → 解包 → 按清单补装软件包和开机自启。
+# 顺序不能反：先解包再重启，否则服务会拿默认配置先跑一遍、写出一批新数据，
+# 再解包就是新旧混在一起。
+set -euo pipefail
+
+PKG="${1:-}"
+MODE="${2:-}"
+if [ -z "$PKG" ] || [ "$PKG" = "-h" ] || [ "$PKG" = "--help" ]; then
+  cat <<'EOF'
+用法: msm8916-restore <msm8916-state-*.tar.zst> [--no-apt | --check]
+
+  --no-apt   只还原文件，不装软件包（离线或不想动包管理器时用）
+  --check    只校验包内容和清单，一个文件都不动
+EOF
+  exit 0
+fi
+
+[ "$(id -u)" = 0 ] || { echo "需要 root：sudo $0 $PKG" >&2; exit 1; }
+[ -f "$PKG" ] || { echo "找不到：$PKG" >&2; exit 1; }
+
+# 按扩展名选解压器（备份脚本在没 zstd 时会退回 gzip，包名跟着变）
+case "$PKG" in
+  *.tar.zst) DEC="zstd -d" ;;
+  *.tar.gz|*.tgz) DEC="gzip -d" ;;
+  *) DEC="cat" ;;
+esac
+
+cd "$(dirname "$PKG")"
+PKG="$(basename "$PKG")"
+
+# ---- 1. 校验 ----
+if [ -f "$PKG.sha256" ]; then
+  echo "[restore] 校验 sha256"
+  sha256sum -c "$PKG.sha256" || { echo "[restore] 校验失败，包可能坏了" >&2; exit 1; }
+else
+  echo "[restore] 没有 .sha256，跳过校验"
+fi
+
+if ! tar -I "$DEC" -tf "$PKG" 2>/dev/null | grep -qx 'var/lib/msm8916-backup/manifest.txt'; then
+  echo "[restore] 这不是 msm8916-backup 生成的包（缺 var/lib/msm8916-backup/manifest.txt）" >&2
+  exit 1
+fi
+
+TMPM=$(mktemp -d)
+trap 'rm -rf "$TMPM"' EXIT
+tar -I "$DEC" -xf "$PKG" -C "$TMPM" var/lib/msm8916-backup/manifest.txt 2>/dev/null || true
+echo "[restore] 包的来源："
+sed 's/^/    /' "$TMPM/var/lib/msm8916-backup/manifest.txt" 2>/dev/null || echo "    (读不到 manifest)"
+
+if [ "$MODE" = "--check" ]; then
+  echo "[restore] 校验通过（--check 模式，未改动系统）"
+  echo "[restore] 包内顶层目录："
+  tar -I "$DEC" -tf "$PKG" | awk -F/ 'NF>1{print $1}' | sort -u | sed 's/^/    /'
+  exit 0
+fi
+
+# ---- 2. 当前 /etc 留一份，解包出问题还能捞回来 ----
+BK="/etc.msm8916-prev-$(date +%Y%m%d-%H%M%S)"
+echo "[restore] 现有 /etc 备份到 $BK"
+cp -a /etc "$BK"
+
+# ---- 3. 解包 ----
+echo "[restore] 解包到 /"
+tar -C / -I "$DEC" -xf "$PKG"
+
+# ---- 4. 软件包与自启 ----
+if [ "$MODE" != "--no-apt" ] && [ -f /var/lib/msm8916-backup/dpkg-selections.txt ]; then
+  echo "[restore] 恢复软件包选择（网络要通，可能要几分钟）"
+  # set-selections 只改清单里点名的包，新系统自带的新包不会被删
+  if dpkg --set-selections < /var/lib/msm8916-backup/dpkg-selections.txt; then
+    apt-get dselect-upgrade -y || echo "[restore] 装包没全成功，看上面的报错；可稍后重跑 apt-get dselect-upgrade -y"
+  else
+    echo "[restore] dpkg --set-selections 失败，跳过装包（文件已经还原了）"
+  fi
+fi
+
+if [ -f /var/lib/msm8916-backup/enabled-units.txt ]; then
+  echo "[restore] 恢复开机自启"
+  while read -r u; do
+    [ -n "$u" ] || continue
+    systemctl enable "$u" >/dev/null 2>&1 || true
+  done < /var/lib/msm8916-backup/enabled-units.txt
+fi
+
+echo
+echo "[restore] 完成。检查一下再重启："
+echo "    systemctl --failed"
+echo "    nmcli device status"
+echo "然后执行： systemctl reboot"
+echo
+echo "不满意想退回：把 $BK 换回 /etc 即可（cp -a $BK/. /etc/）"

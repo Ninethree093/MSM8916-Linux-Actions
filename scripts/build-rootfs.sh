@@ -113,7 +113,7 @@ PKGS="$PKGS,nftables,etherwake"
 # 命令行日常工具：编辑器（nano 在主列表里）、多窗口、文件类型识别、目录树、压缩包
 # 用 vim-tiny 而不是 vim：完整 vim 要拉 vim-runtime（38MB），而这机器上
 # 就是改改配置文件、看看日志，tiny 够用（命令兼容，只是没有语法高亮和插件）。
-PKGS="$PKGS,vim-tiny,tmux,file,tree,zip,ncdu"
+PKGS="$PKGS,vim-tiny,tmux,file,tree,zip,ncdu,zstd"
 # 外接存储：本机内核只编了 ext4/vfat/f2fs，没有 exfat、ntfs3 模块，
 # 所以 exfat 与 NTFS 必须装用户态驱动；plocate 给「文件搜索」页做全盘索引。
 PKGS="$PKGS,exfat-fuse,ntfs-3g,plocate"
@@ -321,12 +321,13 @@ fi
 # （Build_MSM8916_Debian #9 就是这么红的）。检查已移到 overlay 之后。
 
 # ---- 3.75 cockpit-files ----
-# Debian 13：main 里没有，只在 trixie-backports（46-1~bpo13+1），用下面的脚本单独取。
+# Debian 13：main 里没有，只在 <suite>-backports（当前 trixie 上是 46-1~bpo13+1），
+# 用下面的脚本单独取。suite 名由调用方传进去，换 Debian 大版本时不用改这里。
 # Ubuntu 26.04：universe 里就有，已经写进 PKGS，这里跳过 —— 不然会去
-#   <ubuntu 镜像>/dists/trixie-backports 上找 Debian 的套件名，必然 404。
+#   <ubuntu 镜像>/dists/<suite>-backports 上找 Debian 的套件名，必然 404。
 if [ "$DISTRO" = "debian" ] && [ "${WITH_COCKPIT_FILES:-true}" = "true" ]; then
   log "安装 cockpit-files（backports）"
-  OUT="$OUT" MIRROR="$MIRROR" bash "$REPO/scripts/install-backports-deb.sh" cockpit-files || \
+  OUT="$OUT" MIRROR="$MIRROR" bash "$REPO/scripts/install-backports-deb.sh" cockpit-files "${SUITE}-backports" || \
     echo "::warning::cockpit-files 安装失败，Cockpit 少了文件管理页（不影响其它功能）"
 fi
 # Ubuntu 是从 universe 直接装进 PKGS 的，但这里要真断言一下：

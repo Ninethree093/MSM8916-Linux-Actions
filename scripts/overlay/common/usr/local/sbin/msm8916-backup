@@ -1,0 +1,140 @@
+#!/bin/bash
+# msm8916-backup —— 把长在系统盘上的「状态」打成一个可还原的包
+#
+# 重刷 rootfs 会清空 /，但真正难重建的是配置和服务数据。这个脚本把它们
+# 收进一个 tar.zst，重刷后 `msm8916-restore` 一条命令还原。
+#
+#   msm8916-backup                  # 自动选 /media 下的 U 盘，没有就存 /root
+#   msm8916-backup -o /media/sda1   # 指定输出目录
+#   msm8916-backup --with-docker    # 连 docker 数据卷一起（体积大，按需）
+#
+# 包里有：/etc /opt /root /home /usr/local，外加 /var/lib/msm8916-backup/
+# 下的清单（manifest、dpkg selections、开机自启单元、docker 列表）。
+# 不包含 docker 镜像层和 overlay2——这些能重拉，没必要备份。
+set -euo pipefail
+
+DEST=""
+WITH_DOCKER=0
+
+usage() {
+  cat <<'EOF'
+用法: msm8916-backup [-o 目录] [--with-docker]
+
+  -o, --output DIR   输出目录（默认自动找 /media 下的外接盘，找不到用 /root）
+      --with-docker  连 /var/lib/docker/volumes 一起打包（容器数据卷）
+  -h, --help         这份说明
+
+还原：msm8916-restore <生成的 .tar.zst>
+EOF
+  exit 0
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o|--output) DEST="${2:?--output 后面要给目录}"; shift 2 ;;
+    --with-docker) WITH_DOCKER=1; shift ;;
+    -h|--help) usage ;;
+    *) echo "未知参数：$1（-h 看用法）" >&2; exit 1 ;;
+  esac
+done
+
+[ "$(id -u)" = 0 ] || { echo "需要 root：sudo $0" >&2; exit 1; }
+
+STAMP=$(date +%Y%m%d-%H%M%S)
+HOST=$(cat /etc/hostname 2>/dev/null || echo msm8916)
+BASE="msm8916-state-${HOST}-${STAMP}"
+
+# 目标目录：优先 /media 下的外接盘（automount 挂上来的），否则退到 /root
+if [ -z "$DEST" ]; then
+  while read -r m; do
+    [ -w "$m" ] && { DEST="$m"; break; }
+  done < <(findmnt -rn -o TARGET 2>/dev/null | grep -E '^/media/' || true)
+  [ -n "$DEST" ] || DEST=/root
+fi
+[ -d "$DEST" ] || { echo "目录不存在：$DEST" >&2; exit 1; }
+[ -w "$DEST" ] || { echo "目录不可写：$DEST" >&2; exit 1; }
+
+META=$(mktemp -d)
+trap 'rm -rf "$META"' EXIT
+MDIR="$META/var/lib/msm8916-backup"
+mkdir -p "$MDIR"
+
+# ---- 清单：还原时用得上，出问题时也能直接看 ----
+{
+  echo "创建时间 : $(date -Is)"
+  echo "主机名   : $HOST"
+  echo "内核     : $(uname -r)"
+  echo "根分区   : $(findmnt -n -o SOURCE / 2>/dev/null)  UUID=$(findmnt -n -o UUID / 2>/dev/null)"
+  echo "镜像     : $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME")  ${IMAGE_ID:-} ${IMAGE_VERSION:-}"
+  echo "磁盘占用 : $(df -h / | awk 'NR==2{print $3" / "$2}')"
+} > "$MDIR/manifest.txt"
+[ -f /etc/os-release ] && cp /etc/os-release "$MDIR/os-release.txt"
+
+dpkg --get-selections > "$MDIR/dpkg-selections.txt" 2>/dev/null || true
+systemctl list-unit-files --state=enabled --no-legend 2>/dev/null \
+  | awk '{print $1}' > "$MDIR/enabled-units.txt" || true
+
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  {
+    docker ps -a --format '{{.Names}}  {{.Image}}  {{.Status}}'
+    echo "--- images ---"
+    docker images --format '{{.Repository}}:{{.Tag}}  {{.Size}}'
+    echo "--- volumes ---"
+    docker volume ls --format '{{.Name}}'
+  } > "$MDIR/docker.txt" 2>/dev/null || true
+fi
+
+# ---- 打包 ----
+# 主机名/机器码/ssh host key 都留着：重刷后 SSH 不会因为 host key 变了而报
+# "REMOTE HOST IDENTIFICATION HAS CHANGED"，省掉一次 known_hosts 折腾。
+PATHS=(etc opt root home usr/local)
+[ -d /var/lib/docker/volumes ] && [ "$WITH_DOCKER" = 1 ] && PATHS+=(var/lib/docker/volumes)
+
+# /opt 下的大文件基本都是镜像自带的程序本体（mihomo 57MB、cloudflared 37MB、
+# fn-knock 30MB、filebrowser 27MB…），不是用户状态：重刷后新镜像里本来就有，
+# 而且可能是更新的版本 —— 备份回去等于把新程序覆盖成旧的。所以按「大于 2MB
+# 且可执行」自动排除；配置、数据库、脚本都留下。
+EXCL=()
+while IFS= read -r rel; do
+  [ -n "$rel" ] && EXCL+=(--exclude="$rel")
+done < <(cd / && find opt -type f -size +2M \( -perm -u+x -o -name '*.bin' \) 2>/dev/null)
+[ "${#EXCL[@]}" -gt 0 ] && echo "[backup] 排除程序本体 ${#EXCL[@]} 个（重刷后镜像自带）"
+
+# 压缩器：优先 zstd（快、压缩率好），没装就退回 gzip —— 备份不该因为少个
+# 压缩工具就整个失败（镜像里原本没带 zstd，是这次实测才发现的）。
+EXT="tar.zst"; TAROPT="zstd -3 -T2"
+if ! command -v zstd >/dev/null 2>&1; then
+  EXT="tar.gz"; TAROPT="gzip -6"
+  echo "[backup] 没有 zstd，改用 gzip（装一个会快很多：apt install zstd）"
+fi
+
+OUT="$DEST/$BASE.$EXT"
+echo "[backup] 目标：$OUT"
+echo "[backup] 内容：${PATHS[*]} $([ "$WITH_DOCKER" = 1 ] && echo '+ docker volumes')"
+
+tar -C / -I "$TAROPT" -cf "$OUT" \
+    --ignore-failed-read \
+    --warning=no-file-changed \
+    --exclude='root/.cache' \
+    --exclude='home/*/.cache' \
+    --exclude='opt/*/node_modules/.cache' \
+    "${EXCL[@]}" \
+    "${PATHS[@]}" \
+    -C "$META" var/lib/msm8916-backup || {
+      echo "[backup] 打包失败" >&2; exit 1; }
+
+( cd "$DEST" && sha256sum "$BASE.$EXT" > "$BASE.$EXT.sha256" )
+
+SIZE=$(du -h "$OUT" | awk '{print $1}')
+SUM=$(cut -d' ' -f1 "$OUT.sha256")
+cat <<EOF
+
+[backup] 完成
+  文件: $OUT  ($SIZE)
+  sha256: $SUM
+
+重刷 rootfs 之后，在新系统里执行：
+
+  msm8916-restore $OUT
+
+EOF
