@@ -163,6 +163,9 @@ msm8916-backup / -restore       # 重刷前后搬状态
 内核不走 apt：发行版内核不支持这颗 SoC。重刷前的备份还原、刷坏怎么退，见设备内
 `msm8916-help` 的「九、进 fastboot 与重刷」。
 
+**不要 `apt full-upgrade` 跨大版本**（如 trixie → forky）：没验证过，且内核不会跟着升。
+预装软件各自更新：`dpanel update` 拉新镜像，`knock` 更新 fn-knock，其余跟 `apt upgrade`。
+
 ## 构建
 
 Actions 页面上两个对称入口，输入相同（机型 / 内核系列 / 是否发布 / 构建机）：
