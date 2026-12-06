@@ -1,0 +1,238 @@
+name: Update_upstream_release
+
+# 跟随上游：探测 Debian / Ubuntu 的「最新稳定版」，把 config/distros.conf
+# 里对应的那一行改掉，让两个构建入口（Build_MSM8916_Debian / _Ubuntu）
+# 下次跑就是新版。
+#
+# 只在「新版本所有 apt 源都可访问」时才切换。刚发布那几天 -updates /
+# -security 常常还没就绪，提前切过去会让构建在 apt update 这一步红掉，
+# 所以宁可等一轮。
+#
+# 默认只报告不提交（手动触发时改 apply=true 才落盘）；定时任务自动提交，
+# 因为提交与否都不影响编译 —— 仓库没有 push 触发，编译仍然由人点。
+
+on:
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: '只处理哪个发行版'
+        type: choice
+        options:
+          - both
+          - debian
+          - ubuntu
+        default: both
+      apply:
+        description: '真正改文件并提交（false = 只看报告）'
+        type: boolean
+        default: false
+  schedule:
+    # 每周一 03:00 UTC（北京 11:00）。上游发版基本都在这个节奏上。
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 探测并生成新配置
+        env:
+          IN_DISTRO: ${{ inputs.distro || 'both' }}
+          APPLY: ${{ inputs.apply || 'false' }}
+        run: |
+          python3 - <<'PY' > report.md
+          import os, re, urllib.request
+
+          CONF = 'config/distros.conf'
+          OUT = os.path.join(os.environ.get('RUNNER_TEMP') or '/tmp', 'new-distros.conf')
+          want = os.environ.get('IN_DISTRO', 'both')
+          UA = {'User-Agent': 'msm8916-update/1.0'}
+
+          def get(url, timeout=30):
+              req = urllib.request.Request(url, headers=UA)
+              with urllib.request.urlopen(req, timeout=timeout) as r:
+                  return r.read().decode('utf-8', 'replace')
+
+          def ok(url, timeout=25):
+              # 有些镜像对 HEAD 返回 405，退一步用 Range GET 只取 1 字节
+              for method in ('HEAD', 'GET'):
+                  try:
+                      req = urllib.request.Request(url, method=method, headers=UA)
+                      if method == 'GET':
+                          req.add_header('Range', 'bytes=0-0')
+                      with urllib.request.urlopen(req, timeout=timeout) as r:
+                          return 200 <= r.status < 300
+                  except Exception:
+                      continue
+              return False
+
+          # ---------- 读现有配置 ----------
+          lines = open(CONF, encoding='utf-8').read().split('\n')
+          rows, idx = [], {}
+          for i, line in enumerate(lines):
+              s = line.strip()
+              if not s or s.startswith('#'):
+                  continue
+              cells = [x.strip() for x in s.split('|')]
+              if len(cells) < 5:
+                  continue
+              idx[cells[0]] = i
+              rows.append(cells)
+
+          def probe_dist(name, mirror, suite):
+              if name == 'debian':
+                  sec = mirror[:-len('/debian')] + '/debian-security' if mirror.endswith('/debian') else mirror
+                  checks = [
+                      ('main',      f'{mirror}/dists/{suite}/Release'),
+                      ('updates',   f'{mirror}/dists/{suite}-updates/Release'),
+                      ('security',  f'{sec}/dists/{suite}-security/Release'),
+                      ('backports', f'{mirror}/dists/{suite}-backports/Release'),
+                  ]
+              else:
+                  checks = [
+                      ('main',     f'{mirror}/dists/{suite}/Release'),
+                      ('updates',  f'{mirror}/dists/{suite}-updates/Release'),
+                      ('security', f'{mirror}/dists/{suite}-security/Release'),
+                  ]
+              return [(n, u, ok(u)) for n, u in checks]
+
+          # ---------- 探测上游 ----------
+          new = {}
+          errs = []
+
+          if want in ('both', 'debian'):
+              try:
+                  txt = get('https://deb.debian.org/debian/dists/stable/Release')
+                  cn = re.search(r'^Codename:\s*(\S+)', txt, re.M).group(1)
+                  ver = re.search(r'^Version:\s*([\d.]+)', txt, re.M).group(1)
+                  major = int(ver.split('.')[0])
+                  new['debian'] = {
+                      'suite': cn, 'tag': f'Debian{major}',
+                      'label': f'Debian {major} ({cn})', 'note': '当前 stable',
+                  }
+              except Exception as e:
+                  errs.append(f'Debian 探测失败：{e}')
+
+          if want in ('both', 'ubuntu'):
+              try:
+                  txt = get('https://changelogs.ubuntu.com/meta-release-lts')
+                  cands = []
+                  for blk in re.split(r'\n\s*\n', txt):
+                      if 'Version:' not in blk:
+                          continue
+                      d = dict(re.findall(r'^(\w+):\s*(.+)$', blk, re.M))
+                      if d.get('Supported') == '1' and 'LTS' in d.get('Version', ''):
+                          cands.append(d)
+                  last = cands[-1]
+                  ver = last['Version'].split()[0]
+                  maj, mi = ver.split('.')[0], int(ver.split('.')[1])
+                  new['ubuntu'] = {
+                      'suite': last['Dist'], 'tag': f'Ubuntu{maj}{mi:02d}',
+                      'label': f"Ubuntu {last['Version']}",
+                      'note': last.get('Name', ''),
+                  }
+              except Exception as e:
+                  errs.append(f'Ubuntu 探测失败：{e}')
+
+          # ---------- 比对 + 可用性 ----------
+          def render(c):
+              return (f"{c[0]:<9}| {c[1]:<10}| {c[2]:<12}| {c[3]:<23}| {c[4]:<36}| {c[5]}")
+
+          changed, blocked, report = [], [], []
+          report.append('## 上游稳定版探测\n')
+          report.append('| 发行版 | 配置里的 suite | 上游最新稳定版 | 结论 |')
+          report.append('| --- | --- | --- | --- |')
+
+          for name in ('debian', 'ubuntu'):
+              if name not in new:
+                  continue
+              old = next((r for r in rows if r[0] == name), None)
+              if old is None:
+                  report.append(f'| {name} | （配置里没有） | `{new[name]["suite"]}` | 缺行，需人工加 |')
+                  continue
+              same = (old[1] == new[name]['suite'])
+              if same:
+                  report.append(f'| {name} | `{old[1]}` | `{new[name]["suite"]}` | 已是最新 |')
+                  continue
+              checks = probe_dist(name, old[4], new[name]['suite'])
+              missing = [n for n, u, good in checks if not good]
+              report.append(f'| {name} | `{old[1]}` | `{new[name]["suite"]}` | '
+                            + ('可切换' if not missing else '暂不切换：缺 ' + '、'.join(missing)) + ' |')
+              if missing:
+                  blocked.append((name, missing, checks))
+                  continue
+              nc = [name, new[name]['suite'], new[name]['tag'],
+                    new[name]['label'], old[4], new[name]['note']]
+              lines[idx[name]] = render(nc)
+              changed.append((name, old, nc, checks))
+
+          open(OUT, 'w', encoding='utf-8').write('\n'.join(lines))
+
+          # ---------- 明细 ----------
+          if errs:
+              report.append('\n### 探测错误\n')
+              for e in errs:
+                  report.append(f'- {e}')
+          if blocked:
+              report.append('\n### 为什么暂不切换\n')
+              for name, missing, checks in blocked:
+                  report.append(f'**{name}** 的新 suite 还有源没就绪：')
+                  for n, u, good in checks:
+                      report.append(f'- `{n}` {"OK" if good else "取不到"}  {u}')
+          if changed:
+              report.append('\n### 将要改动\n')
+              for name, old, nc, checks in changed:
+                  report.append(f'**{name}**：`{old[1]}` → `{nc[1]}`（tag `{old[2]}` → `{nc[2]}`）\n')
+                  report.append('| 源 | 状态 |')
+                  report.append('| --- | --- |')
+                  for n, u, good in checks:
+                      report.append(f'| {n} | {"OK" if good else "取不到"} |')
+                  report.append('')
+              report.append('还需人工跟的地方（工作流不会动）：')
+              report.append('- `README.md` 的「两个发行版」表格与 Release 命名示例')
+              report.append('- `docs/成果汇总.md` 里的发行版描述')
+          if not changed and not blocked and not errs:
+              report.append('\n配置里的版本就是上游当前稳定版，无需改动。')
+
+          report.append('\n### 改完之后\n')
+          report.append('提交不会自动编译（仓库没有 push 触发），去点这两个入口：')
+          report.append('- [Build_MSM8916_Debian](../../actions/workflows/build-debian.yml)')
+          report.append('- [Build_MSM8916_Ubuntu](../../actions/workflows/build-ubuntu.yml)')
+          print('\n'.join(report))
+          PY
+
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f "$RUNNER_TEMP/new-distros.conf" ] && ! diff -q config/distros.conf "$RUNNER_TEMP/new-distros.conf" >/dev/null; then
+            echo ":::::: diff ::::::"
+            diff -u config/distros.conf "$RUNNER_TEMP/new-distros.conf" || true
+            if [ "$APPLY" = "true" ]; then
+              cp "$RUNNER_TEMP/new-distros.conf" config/distros.conf
+              echo "APPLIED=1" >> "$GITHUB_ENV"
+            else
+              echo "（apply=false，只报告不落盘）"
+            fi
+          else
+            echo "配置无需改动"
+          fi
+
+      - name: 提交
+        if: env.APPLIED == '1'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAGS=$(grep -E '^(debian|ubuntu)' config/distros.conf | awk -F'|' '{gsub(/ /,"",$3); printf "%s ", $3}')
+          git add config/distros.conf
+          git commit -m "chore(distro): 跟随上游稳定版 ${TAGS}"
+          git push
