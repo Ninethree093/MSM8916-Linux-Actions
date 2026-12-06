@@ -7,6 +7,7 @@
 #     USB gadget 等 Debian 侧必需项（细节见 fragment 里的注释）
 #   - DTS 用 dts/ 目录里自维护的 11 个文件覆盖到 arch/arm64/boot/dts/qcom/
 #   - 只编我们需要的 8 个 dtb，不跑 make dtbs（arm64 全量有两千多个，纯浪费）
+#   - 固定 KBUILD_BUILD_*，让同输入的产物字节一致（可复现，缓存才可对账）
 #
 # 输入环境变量：
 #   KVER_MAJOR  内核系列，默认 6.18
@@ -86,6 +87,24 @@ if [ ! -f "$TARBALL" ]; then
 fi
 [ -d "linux-${VER}" ] || tar -xf "$TARBALL"
 cd "linux-${VER}"
+
+# ---- 2.4 可复现构建：固定构建者与时刻 ----
+# 内核会把 KBUILD_BUILD_USER/HOST/TIMESTAMP 编进版本串（`uname -v` 里那串
+# "runner@fv-az… Wed Nov 11 …"）。不固定的话，同一份源码、同一份配置，两次构建
+# 出来的 Image.gz 字节不同 —— 缓存里的产物也就无法与重编结果对账，
+# Debian 与 Ubuntu 拿到的内核也不是同一份字节。
+#
+# 时刻取源码包里 Makefile 的 mtime（上游 tarball 保存的就是发布时的提交时间），
+# 所以只要是同版本 tarball，这个值恒定。
+SRC_MTIME=$(stat -c %Y Makefile 2>/dev/null || echo 0)
+if [ "$SRC_MTIME" -gt 0 ] 2>/dev/null; then
+    export KBUILD_BUILD_TIMESTAMP="$(date -u -R -d "@$SRC_MTIME")"
+else
+    export KBUILD_BUILD_TIMESTAMP="$(date -u -R -d "@0")"
+fi
+export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-ninethree}"
+export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-msm8916}"
+log "可复现构建：${KBUILD_BUILD_USER}@${KBUILD_BUILD_HOST} / ${KBUILD_BUILD_TIMESTAMP}"
 
 # ---- 2.5 DTS 语法预检 ----
 # dtc 的块注释里只要出现 */ 就会提前闭合，后面的内容变成裸 token 直接语法错误。

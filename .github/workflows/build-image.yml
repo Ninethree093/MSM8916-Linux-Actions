@@ -144,14 +144,40 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out/kernel
-          key: kernel-bin-${{ steps.kver.outputs.ver }}-${{ hashFiles('config/msm8916_defconfig', 'config/kernel-fragment.config', 'config/devices.conf', 'dts/**', 'patches/**', 'scripts/build-kernel.sh') }}
+          # 内核侧脚本以后可能拆到 scripts/kernel/，一起哈希，免得改脚本不失效。
+          # 注意别把 scripts/** 整个哈希进来：build-rootfs.sh 几乎每次改动都会变，
+          # 那会让内核缓存跟着失效，违背「只有内核相关改动才重编」。
+          key: kernel-bin-${{ steps.kver.outputs.ver }}-${{ hashFiles('config/msm8916_defconfig', 'config/kernel-fragment.config', 'config/devices.conf', 'dts/**', 'patches/**', 'scripts/build-kernel.sh', 'scripts/kernel/**') }}
 
-      - name: 内核产物已命中，跳过编译
+      - name: 内核产物已命中，校验后跳过编译
         if: steps.kout.outputs.cache-hit == 'true'
+        env:
+          VER: ${{ steps.kver.outputs.ver }}
         run: |
-          echo "同版本、同配置、同 dts、同脚本 —— 直接复用上次的产物"
+          echo "同版本、同配置、同 dts、同脚本 —— 复用上次的产物"
           ls -l out/kernel
-          [ -f out/kernel/Image.gz ] || { echo "::error::缓存命中但 Image.gz 不见了"; exit 1; }
+
+          # 缓存是二进制块，恢复到残缺内容也不会自己报错，这里逐项对账。
+          # 三条都过了才算「缓存里的东西和重编出来的一样可用」。
+          [ -f out/kernel/Image.gz ] || { echo "::error::缓存里没有 Image.gz"; exit 1; }
+
+          KV=$(cat out/kernel/kernel-version.txt 2>/dev/null || echo "")
+          case "$KV" in
+            "$VER"*) echo "  版本对账 ✓ $KV" ;;
+            *) echo "::error::缓存里的内核是 $KV，本次要的是 $VER*"; exit 1 ;;
+          esac
+
+          # dtb 份数必须与机型表一致（表里同一份 dtb 可能被多个机型引用，按去重算）
+          want=$(grep -v '^[[:space:]]*#' config/devices.conf \
+                 | grep -v '^[[:space:]]*$' \
+                 | cut -d'|' -f4 | sed 's/^ *//; s/ *$//' | sort -u | wc -l)
+          got=$(ls out/kernel/dtb/*.dtb 2>/dev/null | wc -l)
+          [ "$want" = "$got" ] || { echo "::error::缓存里 dtb 有 $got 份，机型表要 $want 份"; exit 1; }
+          echo "  dtb 对账 ✓ $got 份"
+
+          n=$(find out/kernel/modules -name '*.ko' 2>/dev/null | wc -l)
+          [ "$n" -gt 0 ] || { echo "::error::缓存里没有内核模块"; exit 1; }
+          echo "  模块对账 ✓ $n 个 .ko"
 
       - name: 恢复内核源码包
         if: steps.kout.outputs.cache-hit != 'true'
@@ -165,7 +191,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ steps.kver.outputs.ver }}-${{ hashFiles('config/msm8916_defconfig', 'config/kernel-fragment.config', 'scripts/build-kernel.sh') }}
+          # 只按「版本 + 配置」分桶：ccache 本身按键编译命令哈希，脚本改动不需要让缓存全废。
+          # 加上配置哈希是为了改配置时能存一份新缓存（缓存 key 是不可变的）。
+          key: ccache-${{ steps.kver.outputs.ver }}-${{ hashFiles('config/msm8916_defconfig', 'config/kernel-fragment.config') }}
           restore-keys: |
             ccache-${{ steps.kver.outputs.ver }}-
 
@@ -225,6 +253,24 @@ jobs:
           [ "$(uname -m)" = "aarch64" ] && QEMU_PKG=""
           sudo apt-get install -y -qq --no-install-recommends \
             mmdebstrap $QEMU_PKG e2fsprogs zstd jq uuid-runtime
+
+      # fn-knock 每次构建都要从 CDN 下几十 MB（实测 68 秒，是 rootfs 里最大的一笔）。
+      # 版本号变了才需要换内容，所以按版本做 key；下载脚本仍会逐次校验 sha256。
+      - name: 解析 fn-knock 版本
+        id: fnk
+        run: |
+          BASE="${FN_KNOCK_BASE_URL:-https://cdn.fnknock.cn}"
+          VER=$(curl -fsSL --retry 3 --connect-timeout 15 "$BASE/linux/latest/arm64.env" \
+                | tr -d '\r' | awk -F= '/^VERSION=/{print $2}') || VER=""
+          [ -n "$VER" ] || { echo "::warning::取不到 fn-knock 版本清单，按无缓存处理"; VER=unknown; }
+          echo "fn-knock $VER"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: 恢复 fn-knock 下载缓存
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/msm8916-dl
+          key: fn-knock-pkg-${{ steps.fnk.outputs.ver }}
 
       - name: 制作 rootfs
         env:

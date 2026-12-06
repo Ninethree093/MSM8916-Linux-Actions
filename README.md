@@ -227,8 +227,14 @@ Actions 页面上两个对称入口，输入相同（机型 / 内核系列 / 是
 
 内核只编一次、之后复用：`out/kernel` 按「内核版本 + defconfig + fragment + 机型表 +
 dts + 补丁 + 构建脚本」的哈希做 `actions/cache`，输入没变就**直接跳过编译**
-（只改文档、overlay 时必命中）；输入变了才重编，此时源码包与 ccache 也会命中，
-少下一次 140MB 的 tarball、只重编改动到的文件。所以成对构建不会把同一份内核各编一遍。
+（只改文档、overlay 时必命中），跳过前会核对 Image.gz、版本号、dtb 份数、模块数。
+输入变了才重编，此时源码包与 ccache 也会命中，少下一次 140MB 的 tarball。
+
+**内核可复现**：构建时固定 `KBUILD_BUILD_USER/HOST/TIMESTAMP`（时刻取源码包 `Makefile`
+的 mtime），所以同一份输入两次构建出的 `Image.gz` 字节一致 —— Debian 与 Ubuntu 拿到的
+内核是同一份字节，缓存里的产物也能与重编结果逐字节对账。
+
+`fn-knock` 的发布包按版本号缓存下载，不再每次重下几十 MB（实测省 60 秒上下）。
 
 13 个机型对应 8 份设备树，列表在 `config/devices.conf`，设备树在 `dts/`。
 

@@ -15,6 +15,7 @@
 # 环境变量：
 #   OUT             rootfs 目录（必需）
 #   FN_KNOCK_VERSION 留空则用 CDN 上的最新版；填了就校验版本一致
+#   FN_KNOCK_CACHE_DIR 下载缓存目录，默认 $HOME/.cache/msm8916-dl
 set -euo pipefail
 
 : "${OUT:?需要 OUT}"
@@ -43,15 +44,32 @@ if [ -n "$WANT_VER" ] && [ "$WANT_VER" != "$VER" ]; then
 fi
 
 echo "  fn-knock $VER（$(awk -v z="$SIZE" 'BEGIN{printf "%.1f MB", z/1048576}')）"
-curl -fsSL --retry 3 --connect-timeout 20 -o "$TMP/pkg.tar.gz" "$URL"
-
-GOT=$(sha256sum "$TMP/pkg.tar.gz" | awk '{print $1}')
-[ "$GOT" = "$SHA" ] || { echo "::error::sha256 不匹配！期望 $SHA 实际 $GOT"; exit 1; }
+# 下载缓存：每次构建都要重下几十 MB（实测 68 秒），而只有版本号变了才需要换内容。
+# CI 上把 $HOME/.cache/msm8916-dl 挂 actions/cache，key 用版本号。
+# 缓存命中也照样校验 sha256 —— 缓存内容不可信，清单才是权威。
+CACHE="${FN_KNOCK_CACHE_DIR:-$HOME/.cache/msm8916-dl}"
+mkdir -p "$CACHE" 2>/dev/null || true
+PKG=""
+if [ -f "$CACHE/fn-knock-$VER.tar.gz" ]; then
+  if [ "$(sha256sum "$CACHE/fn-knock-$VER.tar.gz" | awk '{print $1}')" = "$SHA" ]; then
+    PKG="$CACHE/fn-knock-$VER.tar.gz"
+    echo "  命中下载缓存（跳过下载）"
+  else
+    echo "  缓存内容与清单不符，重新下载"
+  fi
+fi
+if [ -z "$PKG" ]; then
+  curl -fsSL --retry 3 --connect-timeout 20 -o "$TMP/pkg.tar.gz" "$URL"
+  GOT=$(sha256sum "$TMP/pkg.tar.gz" | awk '{print $1}')
+  [ "$GOT" = "$SHA" ] || { echo "::error::sha256 不匹配！期望 $SHA 实际 $GOT"; exit 1; }
+  PKG="$TMP/pkg.tar.gz"
+  cp -f "$PKG" "$CACHE/fn-knock-$VER.tar.gz" 2>/dev/null || true
+fi
 echo "  sha256 ✓"
 
 # 按官方安装后的布局铺
 sudo mkdir -p "$OUT/opt/fn-knock" "$OUT/etc/fn-knock" "$OUT/var/lib/fn-knock" "$OUT/usr/local/bin"
-sudo tar -xzf "$TMP/pkg.tar.gz" -C "$OUT/opt/fn-knock"
+sudo tar -xzf "$PKG" -C "$OUT/opt/fn-knock"
 sudo mv "$OUT/opt/fn-knock/fn-knock" "$OUT/opt/fn-knock/$VER"
 # 软链必须是**相对**的："2.5.12" 而不是 "/opt/fn-knock/2.5.12"。
 # 绝对路径的软链在宿主机上检查 $OUT/opt/fn-knock/current/bin/knock 时，
