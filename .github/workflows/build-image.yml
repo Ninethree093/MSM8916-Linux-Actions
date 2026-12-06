@@ -115,12 +115,65 @@ jobs:
           [ "$(uname -m)" = "x86_64" ] && CROSS_PKG=gcc-aarch64-linux-gnu
           sudo apt-get install -y -qq --no-install-recommends \
             build-essential bc bison flex libssl-dev libelf-dev \
-            dwarves rsync cpio kmod zstd jq $CROSS_PKG \
+            dwarves rsync cpio kmod zstd jq ccache $CROSS_PKG \
             device-tree-compiler
 
-      - name: 编译内核
+      # 三个缓存都是为了这一步。内核是全流水线最贵的环节（冷启动 7 分钟上下），
+      # 而成对构建（Debian + Ubuntu）会把同一份内核各编一遍。
+      #
+      # 层次：产物命中 → 直接跳过；产物没命中 → 用 ccache 少编；源码包命中 → 少下 140MB。
+
+      - name: 解析内核版本
+        id: kver
         env:
           KVER_MAJOR: ${{ inputs.kver_major }}
+        run: |
+          # 先解析一次，缓存 key 和编译脚本共用同一个版本号
+          VER=$(curl -fsSL https://www.kernel.org/releases.json \
+                | jq -r --arg p "$KVER_MAJOR." \
+                  '[.releases[].version | select(startswith($p))] | sort_by(split(".")|map(tonumber)) | last')
+          [ -n "$VER" ] && [ "$VER" != "null" ] || { echo "::error::找不到 ${KVER_MAJOR}.x 的稳定版本"; exit 1; }
+          echo "内核版本 $VER"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+
+      # key 覆盖所有会影响产物的输入：内核版本、defconfig、fragment、机型表、dts、补丁、脚本。
+      # 刻意不给 restore-keys —— 用错版本的 Image.gz 比多等几分钟严重得多。
+      # 只改文档 / overlay / workflows 时这个 key 不变，直接命中。
+      - name: 恢复内核产物
+        id: kout
+        uses: actions/cache@v4
+        with:
+          path: out/kernel
+          key: kernel-bin-${{ steps.kver.outputs.ver }}-${{ hashFiles('config/msm8916_defconfig', 'config/kernel-fragment.config', 'config/devices.conf', 'dts/**', 'patches/**', 'scripts/build-kernel.sh') }}
+
+      - name: 内核产物已命中，跳过编译
+        if: steps.kout.outputs.cache-hit == 'true'
+        run: |
+          echo "同版本、同配置、同 dts、同脚本 —— 直接复用上次的产物"
+          ls -l out/kernel
+          [ -f out/kernel/Image.gz ] || { echo "::error::缓存命中但 Image.gz 不见了"; exit 1; }
+
+      - name: 恢复内核源码包
+        if: steps.kout.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: work/kernel/linux-${{ steps.kver.outputs.ver }}.tar.xz
+          key: kernel-tar-${{ steps.kver.outputs.ver }}
+
+      - name: 恢复 ccache
+        if: steps.kout.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ steps.kver.outputs.ver }}-${{ hashFiles('config/msm8916_defconfig', 'config/kernel-fragment.config', 'scripts/build-kernel.sh') }}
+          restore-keys: |
+            ccache-${{ steps.kver.outputs.ver }}-
+
+      - name: 编译内核
+        if: steps.kout.outputs.cache-hit != 'true'
+        env:
+          KVER_MAJOR: ${{ inputs.kver_major }}
+          KVER: ${{ steps.kver.outputs.ver }}
           OUT: ${{ github.workspace }}/out/kernel
           WORK: ${{ github.workspace }}/work/kernel
         run: |
@@ -132,7 +185,7 @@ jobs:
           # 配置是本项目最大的未知数（defconfig 来自 msm8916-mainline 7.0，
           # 用 olddefconfig 收敛到 6.18，被丢掉了哪些符号看不出来）。
           # 把最终 .config 放进产物，出问题时能直接比对。
-          find work/kernel -maxdepth 3 -name .config -path "*/linux-*/*" | head -1 | while read -r c; do
+          find work/kernel -maxdepth 3 -name .config -path "*/linux-*/*" 2>/dev/null | head -1 | while read -r c; do
             cp "$c" out/kernel/kernel-dotconfig || true
             echo "已保存 $(basename "$(dirname "$c")") 的 .config"
           done

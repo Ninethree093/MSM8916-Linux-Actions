@@ -9,7 +9,8 @@
 #   - 只编我们需要的 8 个 dtb，不跑 make dtbs（arm64 全量有两千多个，纯浪费）
 #
 # 输入环境变量：
-#   KVER_MAJOR  内核系列，默认 6.12
+#   KVER_MAJOR  内核系列，默认 6.18
+#   KVER        直接指定版本号（工作流预先解析后传入，避免重复查 kernel.org）
 #   OUT         产物目录，默认 ./out/kernel
 # 产物：
 #   $OUT/Image.gz  $OUT/dtb/*.dtb  $OUT/modules/lib/modules/<ver>/**  $OUT/kernel-version.txt
@@ -31,13 +32,47 @@ fi
 
 log() { printf '\n=== %s ===\n' "$*"; }
 
-# ---- 1. 选出该系列最新的稳定版 ----
-log "解析 kernel.org 上 ${KVER_MAJOR}.x 的最新版本"
-VER=$(curl -fsSL https://www.kernel.org/releases.json \
-      | jq -r --arg p "${KVER_MAJOR}." \
-        '[.releases[].version | select(startswith($p))] | sort_by(split(".")|map(tonumber)) | last')
-[ -n "$VER" ] && [ "$VER" != "null" ] || { echo "::error::找不到 ${KVER_MAJOR}.x 的稳定版本"; exit 1; }
-echo "选定版本: $VER"
+# ---- 0. ccache（可选） ----
+# 内核编译是这份流水线最贵的一步（冷启动 7 分钟上下）。ccache 命中时只重编改动
+# 到的文件：只改文档/overlay 时命中率接近 100%，改 dts 时也只需重编 dtb。
+CC_WRAP=""
+CC_ARGS=()
+if command -v ccache >/dev/null 2>&1; then
+    export CCACHE_DIR="${CCACHE_DIR:-$HOME/.ccache}"
+    export CCACHE_COMPRESS=1
+    export CCACHE_NOHASHDIR=1
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
+    ccache --set-config=max_size="$CCACHE_MAXSIZE" >/dev/null 2>&1 || true
+    ccache --set-config=compression=true      >/dev/null 2>&1 || true
+    CC_WRAP="ccache "
+    CC_ARGS=(CC="${CC_WRAP}${CROSS}gcc" HOSTCC="${CC_WRAP}gcc")
+    log "启用 ccache（$(ccache --version | head -1)，上限 $CCACHE_MAXSIZE）"
+else
+    log "没有 ccache，按原样全量编译"
+fi
+
+mkc() {
+    if [ "${#CC_ARGS[@]}" -gt 0 ]; then
+        make ARCH=$ARCH CROSS_COMPILE=$CROSS "${CC_ARGS[@]}" "$@"
+    else
+        make ARCH=$ARCH CROSS_COMPILE=$CROSS "$@"
+    fi
+}
+
+# ---- 1. 选版本 ----
+# 工作流会先自己解析一次再传进来（缓存 key 要用同一个版本号）。没传才在这里查，
+# 免得两边各查一次 kernel.org，碰上 releases.json 更新就有对不上的风险。
+if [ -n "${KVER:-}" ]; then
+    VER="$KVER"
+    log "使用指定版本 $VER"
+else
+    log "解析 kernel.org 上 ${KVER_MAJOR}.x 的最新版本"
+    VER=$(curl -fsSL https://www.kernel.org/releases.json \
+          | jq -r --arg p "${KVER_MAJOR}." \
+            '[.releases[].version | select(startswith($p))] | sort_by(split(".")|map(tonumber)) | last')
+    [ -n "$VER" ] && [ "$VER" != "null" ] || { echo "::error::找不到 ${KVER_MAJOR}.x 的稳定版本"; exit 1; }
+    echo "选定版本: $VER"
+fi
 
 mkdir -p "$WORK" "$OUT"
 cd "$WORK"
@@ -105,11 +140,11 @@ fi
 # ---- 4. 配置：defconfig + fragment ----
 log "生成内核配置"
 cp -f "$REPO/config/msm8916_defconfig" arch/arm64/configs/
-make ARCH=$ARCH CROSS_COMPILE=$CROSS msm8916_defconfig
+mkc msm8916_defconfig
 ARCH=$ARCH scripts/kconfig/merge_config.sh -m .config "$REPO/config/kernel-fragment.config" >/dev/null
-make ARCH=$ARCH CROSS_COMPILE=$CROSS olddefconfig
+mkc olddefconfig
 
-KREL=$(make -s ARCH=$ARCH CROSS_COMPILE=$CROSS kernelrelease)
+KREL=$(mkc -s kernelrelease)
 echo "内核版本: $KREL"
 
 # 关键项自检：缺了 USB gadget 就等于设备是块砖，早点报错比编完才发现好
@@ -142,7 +177,7 @@ done < "$REPO/config/kernel-fragment.config"
 
 # ---- 5. 编译 ----
 log "编译 Image.gz + modules"
-make -j"$(nproc)" ARCH=$ARCH CROSS_COMPILE=$CROSS Image.gz modules
+mkc -j"$(nproc)" Image.gz modules
 
 log "登记并编译 DTB"
 mkdir -p "$OUT/dtb"
@@ -163,7 +198,7 @@ done
 
 # 直接 make dtbs：CONFIG_ARCH_QCOM=y 会带上整个 qcom 目录，
 # 比逐个指定目标可靠（单个 dtb 目标的路径解析在不同版本上不一致）。
-make -j"$(nproc)" ARCH=$ARCH CROSS_COMPILE=$CROSS dtbs
+mkc -j"$(nproc)" dtbs
 
 while read -r d; do
   src="arch/arm64/boot/dts/qcom/${d}.dtb"
@@ -179,10 +214,15 @@ done < "$WORK/dtb-list.txt"
 log "收集"
 cp -f arch/arm64/boot/Image.gz "$OUT/"
 rm -rf "$OUT/modules"
-make -s ARCH=$ARCH CROSS_COMPILE=$CROSS INSTALL_MOD_PATH="$OUT/modules" modules_install
+mkc -s INSTALL_MOD_PATH="$OUT/modules" modules_install
 # 去掉 build/source 软链，它们指向 CI 里的绝对路径，拷到 rootfs 里是死链
 rm -f "$OUT/modules/lib/modules/${KREL}/build" "$OUT/modules/lib/modules/${KREL}/source"
 echo "$KREL" > "$OUT/kernel-version.txt"
+
+if [ -n "$CC_WRAP" ]; then
+    log "ccache 统计"
+    ccache -s 2>/dev/null | sed -n '1,14p' || true
+fi
 
 log "产物"
 du -sh "$OUT/Image.gz" "$OUT/dtb" "$OUT/modules"
