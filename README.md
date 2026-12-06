@@ -26,7 +26,15 @@ bootstrap 的定制系统。
 
 ## 刷机
 
-设备跑着系统时，fastboot 在引导层里，先让它带参数重启：
+### 全新设备：先解锁 fastboot
+
+原厂 jz02v10 只有 9008（EDL）、没有 fastboot。第一次刷机要先做
+**9008 全分区备份 → 刷解锁版 aboot**，文件与步骤见 [`flash/README.md`](flash/README.md)。
+做完这一步，下面这套流程才能用。
+
+### 已经在跑 Debian / Ubuntu
+
+fastboot 在引导层里，先让它带参数重启：
 
 ```sh
 systemctl reboot --reboot-argument=bootloader
@@ -152,6 +160,41 @@ msm8916-help                    # 设备内使用说明
 msm8916-backup / -restore       # 重刷前后搬状态
 ```
 
+## 4G / 插卡
+
+镜像保留 4G 能力：`modemmanager`、`libqmi-utils`、`libmbim-utils`、`rmtfs` 已装，
+内核侧 `QCOM_Q6V5_MSS` / `BAM_DMUX` / `RMNET` / `QRTR` / `WWAN` 齐备。
+
+本机 aboot 屏蔽了 modem（见 `flash/README.md` 的「想释放内存」），所以下面三步
+**在这台设备上无法验证**；换未屏蔽机型时按此操作：
+
+**1. 基带固件与 WiFi 校准**（每台设备专属，不能打包）
+
+从 9008 全分区备份里取：
+
+| 来源 | 内容 | 放到 |
+| --- | --- | --- |
+| `0.modem.fat` | `image/` 下全部文件 | `/lib/firmware/` |
+| `23.persist.img` | `WCNSS_qcom_wlan_nv.bin` | `/lib/firmware/wlan/prima/` |
+
+```sh
+scp -r image/*             root@192.168.100.1:/lib/firmware/
+scp WCNSS_qcom_wlan_nv.bin root@192.168.100.1:/lib/firmware/wlan/prima/
+```
+
+**2. 改基带配置**（不插卡开机；插卡用过的先拔卡恢复出厂，全程别插）
+
+设备起来后会出现 `9091` 端口。用 QPST 的 `Service Programming` 连上：
+`Read from Phone` → `UMTS System` → `Perf Service Domain` 从 `PS Only` 改成
+`CS and PS` → `Write to Phone`。不改这项用不了卡、也收不到短信。
+
+**3. 切到外置卡槽**
+
+浏览器打开 `192.168.100.1`（默认 `admin`），左侧「因特网 → SIM 卡切换」，
+选外置卡，密码 `UFIadmin88888`。
+
+重启后 `mmcli -m 0` 能看到 modem 即成功。
+
 ## 系统更新
 
 | 层 | 怎么升 | 要刷机 | 数据 |
@@ -185,7 +228,7 @@ Actions 页面上两个对称入口，输入相同（机型 / 内核系列 / 是
 ## 已知限制
 
 - **WiFi 下行 24~35 Mbps、上行 48~59 Mbps**：AP 模式没有发送帧聚合，要跑满用 USB 网卡
-- **4G 用不了**：本机 aboot 屏蔽了 modem，换未屏蔽机型 + 自备基带固件才行
+- **4G 用不了**：本机 aboot 屏蔽了 modem；换未屏蔽机型 + 自备基带固件，步骤见「4G / 插卡」
 - **USB 取电**：拔掉即断电，无电池，不能被 WOL 唤醒
 - **内存 464MB**：qBittorrent、FileBrowser、mihomo 别长期同时开
 
