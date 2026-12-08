@@ -887,8 +887,42 @@ echo "  apt 源：$MIRROR（${SUITE}${BACKPORTS:+ / -updates / -security / -back
 #
 # 用绝对路径而不是裸 apt-get：Ubuntu 那次报的是 "apt-get: command not found"，
 # 与其猜 PATH，不如直接点名；真不存在的话上面的断言已经先一步拦住了。
-if ! /usr/bin/apt-get update -qq 2>/tmp/apt.err; then
-    echo "::error::apt-get update 失败，/etc/apt/sources.list 内容如下："
+#
+# 为什么要重试：镜像站会边同步边服务，Release 里的 SHA256/Filesize 与实际文件
+# 对不上，apt 直接 fail。Debian #44 就挂在这上面 —— huaweicloud 的
+# trixie-backports/contrib/Packages.xz 正卡在同步中间（Release 里的 Filesize
+# 标着 [weak]）。这种错几十秒后自己就没了，跟镜像内容一点关系没有，
+# 却会把整次构建判红。所以整轮重试 3 次、间隔 20 秒；Acquire::Retries 再管
+# 单个文件的重试（网络抖动 / 校验失败也重下一遍），两层都打开成本很低。
+echo 'Acquire::Retries "3";' > /etc/apt/apt.conf.d/99retries.conf
+apt_up=0
+for apt_try in 1 2 3; do
+    if /usr/bin/apt-get update -qq 2>/tmp/apt.err; then
+        apt_up=1
+        break
+    fi
+    if [ "$apt_try" -lt 3 ]; then
+        echo "  apt-get update 第 $apt_try 次失败（镜像可能正在同步），20 秒后重试"
+        sleep 20
+    fi
+done
+if [ "$apt_up" -eq 0 ]; then
+    # 还有一个可能：镜像站自己坏了（Release 与 Packages.xz 长期对不上，
+    # 不是同步中的几十秒）。这时换一家再试一次 —— 三家国内镜像的路径结构
+    # 一致（/debian、/debian-security、/ubuntu），只换主机名就够。
+    # 换过去成功的话，镜像里的源也一并换成新的那家（同一次构建里索引和包
+    # 必须来自同一来源，否则后面 apt install 会对不上）。
+    MHOST=$(printf '%s' "$MIRROR" | cut -d/ -f3)
+    FBHOST=mirrors.tuna.tsinghua.edu.cn
+    echo "  apt-get update 三次都失败，换镜像 $FBHOST 再试一次"
+    sed -i "s|$MHOST|$FBHOST|g" /etc/apt/sources.list
+    if /usr/bin/apt-get update -qq 2>/tmp/apt.err; then
+        apt_up=1
+        echo "  ✓ 换镜像后可用（镜像内的 apt 源也改成 $FBHOST）"
+    fi
+fi
+if [ "$apt_up" -eq 0 ]; then
+    echo "::error::apt-get update 失败（已重试 3 次 + 换镜像 1 次），/etc/apt/sources.list 内容如下："
     sed 's/^/    /' /etc/apt/sources.list
     tail -5 /tmp/apt.err | sed 's/^/    /'
     echo "    诊断：PATH=$PATH"
