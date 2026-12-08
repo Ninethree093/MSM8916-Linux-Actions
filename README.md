@@ -169,6 +169,10 @@ SMSC 75xx / 95xx。网口、手机 USB 共享、随身 WiFi 插上后 NetworkMan
 切过去就没有 USB 网卡和串口，**第一次先用 `--temp`**。供电约 500mA，大功率设备
 要接带供电的扩展坞。
 
+主机模式下你的唯一入口就是那根网线：`nmtui` 里对它点 Deactivate 会当场失联（设备照常
+运行，拔插网线或 `nmcli connection up "Wired connection 1"` 就回来）。`wlan0` 别在
+`nmtui` 里动 —— 热点归 hostapd 管，切模式用 `wifi-mode`。
+
 ## WiFi 热点
 
 开机自动起，不依赖 USB。
