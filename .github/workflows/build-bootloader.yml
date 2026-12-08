@@ -1,0 +1,91 @@
+name: Build_bootloader
+
+# 自建 lk1st + lk2nd，替代 `flash/` 里那份第三方「芷荷 aboot」。
+#
+# 设备 `fastboot getvar product` 返回 LK1ST_MSM8916 —— 跑的就是 lk1st，
+# 它驻留在 aboot 分区。自己编的意义：可复现、可审计、不依赖别人给的二进制，
+# 将来想改 modem 相关行为也有源码可动。
+#
+# 产物（artifact，**不建 Release**）：
+#   aboot.bin   32 位 ELF，qtestsign 签过，写到 aboot 分区
+#   lk2nd.img   Android boot image，`fastboot flash boot` 用它二次引导
+#
+# 为什么不发 Release：刷错 bootloader 只能 9008 救回来，不该让随便点开页面的人
+# 顺手下载。要发就手动从 artifact 取。
+
+on:
+  workflow_dispatch:
+    inputs:
+      lk2nd_ref:
+        description: 'lk2nd 分支 / 标签（留空用默认分支）'
+        required: false
+        default: ''
+      bundle_dtb:
+        description: 'lk1st 内嵌的 dtb（512MB 内存板用 *-512mb-mtp.dtb）'
+        required: false
+        default: 'msm8916-512mb-mtp.dtb'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: 依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            gcc-arm-none-eabi device-tree-compiler libfdt-dev \
+            python3-cryptography ca-certificates file
+
+      - name: 取源码
+        run: |
+          git clone --depth 1 https://github.com/msm8916-mainline/lk2nd.git lk2nd
+          if [ -n "${{ inputs.lk2nd_ref }}" ]; then
+            cd lk2nd
+            git fetch --depth 1 origin "${{ inputs.lk2nd_ref }}"
+            git checkout --detach FETCH_HEAD
+            cd ..
+          fi
+          git clone --depth 1 https://github.com/msm8916-mainline/qtestsign.git qtestsign
+          echo "== lk2nd 版本 =="
+          git -C lk2nd log -1 --format='%h %ad %s' --date=short
+
+      - name: 编译 lk1st 与 lk2nd
+        run: |
+          cd lk2nd
+          # HS200：这颗 eMMC 支持高速模式，引导阶段用上能明显缩短读取时间。
+          # 这是上游 Makefile 里的开关，写进 project 文件而不是命令行，免得漏传。
+          echo 'DEFINES += USE_TARGET_HS200_CAPS=1' >> project/lk1st-msm8916.mk
+          make -j"$(nproc)" TOOLCHAIN_PREFIX=arm-none-eabi- \
+            LK2ND_BUNDLE_DTB="${{ inputs.bundle_dtb }}" lk1st-msm8916
+          make -j"$(nproc)" TOOLCHAIN_PREFIX=arm-none-eabi- lk2nd-msm8916
+
+      - name: 签名与校验
+        run: |
+          mkdir -p out
+          python3 qtestsign/qtestsign.py aboot \
+            lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn -o out/aboot.bin
+          cp lk2nd/build-lk2nd-msm8916/lk2nd.img out/lk2nd.img
+
+          # 两条硬断言：签名后的 aboot 必须是 32 位 ELF，lk2nd 必须是 Android boot image。
+          # 弄错格式刷进去就是砖，宁可在这里红。
+          file out/aboot.bin | grep -q 'ELF 32-bit' \
+            || { echo "::error::aboot.bin 不是 32 位 ELF"; file out/aboot.bin; exit 1; }
+          file out/lk2nd.img | grep -q 'Android bootimg' \
+            || { echo "::error::lk2nd.img 不是 Android boot image"; file out/lk2nd.img; exit 1; }
+
+          cd out
+          sha256sum aboot.bin lk2nd.img > sha256sums.txt
+          cat sha256sums.txt
+          ls -l
+
+      - name: 上传
+        uses: actions/upload-artifact@v4
+        with:
+          name: msm8916-bootloader
+          path: out/
+          if-no-files-found: error
+          retention-days: 90

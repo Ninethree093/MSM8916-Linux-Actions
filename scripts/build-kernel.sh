@@ -132,12 +132,17 @@ cp -f "$REPO/dts/"*.dtsi arch/arm64/boot/dts/qcom/
 ls -1 "$REPO/dts/"*.dts | while read -r f; do echo "  $(basename "$f")"; done
 
 # ---- 3.5 应用本地补丁 ----
+# 补丁打不上以前是 `|| true` 吞掉的：patch 因上下文变化失败，内核照样编过，
+# 只是少了个功能（下一个版本升级时就很容易这样静默退化）。现在打不上直接红。
 log "应用本地补丁"
 if [ -d "$REPO/patches" ]; then
   for pf in "$REPO"/patches/*.patch; do
     [ -e "$pf" ] || continue
     echo "  $(basename "$pf")"
-    patch -p1 --forward --batch --fuzz=3 < "$pf" || true
+    if ! patch -p1 --forward --batch --fuzz=3 < "$pf"; then
+      echo "::error::补丁打不上：$(basename "$pf")。上下文可能被上游改了，人工核对后再放开"
+      exit 1
+    fi
   done
 fi
 
@@ -154,6 +159,20 @@ if grep -q '0x0fe6, 0x9900' drivers/net/usb/r8152.c; then
 else
   echo "::error::SR9900 的 USB ID 没能加进 r8152，插上会认不到网卡"
   exit 1
+fi
+
+# wcn36xx 的补丁：在这里挡一道行为断言。
+# 只检查"patch 返回 0"不够 —— fuzz 打到别的位置也能返回 0，而功能其实没生效。
+WCN=drivers/net/wireless/ath/wcn36xx
+if [ -f "$REPO/patches/0002-wcn36xx-sessionized-concurrency-basics.patch" ]; then
+  grep -q 'wcn36xx_count_active_sessions' "$WCN/smd.c" \
+    || { echo "::error::wcn36xx 会话计数补丁没落到 smd.c"; exit 1; }
+  echo "  ✓ wcn36xx 多会话计数"
+fi
+if [ -f "$REPO/patches/0003-wcn36xx-sta-ap-concurrency.patch" ]; then
+  grep -q 'wcn36xx_iface_combinations' "$WCN/main.c" \
+    || { echo "::error::wcn36xx 没有声明 STA+AP 接口组合"; exit 1; }
+  echo "  ✓ wcn36xx 声明了同信道 STA+AP 组合"
 fi
 
 # ---- 4. 配置：defconfig + fragment ----

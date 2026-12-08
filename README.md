@@ -32,6 +32,9 @@ bootstrap 的定制系统。
 **9008 全分区备份 → 刷解锁版 aboot**，文件与步骤见 [`flash/README.md`](flash/README.md)。
 做完这一步，下面这套流程才能用。
 
+那份 aboot 也可以用工作流 `Build_bootloader` 自己编（lk1st + qtestsign 签名），
+产物在 run 的 artifact 里，见同一份说明的「自建 bootloader」。
+
 ### 已经在跑 Debian / Ubuntu
 
 fastboot 在引导层里，先让它带参数重启：
@@ -219,6 +222,7 @@ Actions 页面上两个对称入口，输入相同（机型 / 内核系列 / 是
 | `Build_MSM8916_Debian` | `build-debian.yml` | 固定 distro=debian |
 | `Build_MSM8916_Ubuntu` | `build-ubuntu.yml` | 固定 distro=ubuntu |
 | `Update_upstream_release` | `update-upstream.yml` | 每周探测上游稳定版，不编译 |
+| `Build_bootloader` | `build-bootloader.yml` | 自建 lk1st / lk2nd，产物走 artifact，不发 Release |
 
 构建逻辑只有一份，在 `build-image.yml` 里（`workflow_call` 复用），两个入口不直接跑它。
 
