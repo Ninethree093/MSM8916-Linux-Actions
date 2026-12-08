@@ -667,6 +667,14 @@ for u in apt-daily.timer apt-daily-upgrade.timer man-db.timer; do
   systemctl disable "$u" >/dev/null 2>&1 || true
 done
 
+# NetworkManager-wait-online：开机等「网络就绪」才放行 network-online.target。
+# 这台机器自己就是热点 / 路由，设备模式（usb0 共享）没有上游，nm-online 必然
+# 等满超时再返回 1 —— 实测这一条就占掉 1 分 0 秒（整机 userspace 启动 70 秒），
+# 还在 Cockpit「服务」页留一条红色失败。
+# 真需要外网的服务（cloudflared / frpc）是「连不上就重试」，不靠这个判定；
+# 它们 Wants=network-online.target 时，目标会立刻达成，不再陪等。
+systemctl disable NetworkManager-wait-online.service >/dev/null 2>&1 || true
+
 # USB gadget 开机自启
 systemctl enable usb-mode.service >/dev/null 2>&1 || true
 # 热点：用 wpa_supplicant 直接起，不走 NM 的 AP 模式
@@ -707,7 +715,10 @@ fi
 # 状态记在 systemd 的 enable 符号链接里，落在 /etc，重刷之前一直有效。
 # docker.socket 一并关掉：socket 激活会让「关掉」的 docker 在有人连
 # /var/run/docker.sock 时自己复活（Cockpit 的 Docker 页踩过这个坑）。
-systemctl disable docker.service docker.socket >/dev/null 2>&1 || true
+# containerd 也要关：docker 不开它也照样 runs（实测 45.9MB，占 464MB 的十分之一），
+# 而 docker.service 里有 Requires=containerd.service，开 docker 时会自己拉起来，
+# 所以关掉它不影响 `docker-mode on`。
+systemctl disable docker.service docker.socket containerd.service >/dev/null 2>&1 || true
 # Cockpit：Debian 下是 socket 激活；默认 9090 与 mihomo 的控制端口撞车，
 # 我们的 drop-in（cockpit.socket.d/10-port.conf）把它改到 90。
 systemctl enable cockpit.socket >/dev/null 2>&1 || true

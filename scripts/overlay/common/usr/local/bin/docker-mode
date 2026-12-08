@@ -58,6 +58,9 @@ show() {
     se=$(en "$SOCK")
     printf 'Docker 守护进程 : %s（%s）\n' "$(zh_active "$a")" "$(zh_enabled "$e")"
     printf 'socket 激活     : %s（%s）\n' "$(zh_active "$sa")" "$(zh_enabled "$se")"
+    # containerd 是 docker 的下游，docker 不开它也常驻 45MB 左右 —— 464MB 的机器上
+    # 这是十分之一内存，所以单列一行，别让人以为「docker 关了就没占用」。
+    printf 'containerd      : %s（%s）\n' "$(zh_active "$(act containerd.service)")" "$(zh_enabled "$(en containerd.service)")"
     if [ "$e" = "enabled" ]; then
         echo "断电/重启后    : 仍会启动"
     else
@@ -73,12 +76,14 @@ show() {
 }
 
 cmd_on() {
+    # 只启服务，不碰 socket：docker.service 里是 `Requires=docker.socket`，
+    # 启服务时 socket 单元必然跟着起来（dockerd 就绪后真正监听的是它自己的
+    # /run/docker.sock，两者不冲突）。反过来「先 --now stop socket 再启服务」
+    # 会踩坑：socket 的 Triggers=docker.service，停 socket 会把它触发的服务一起停掉。
     if ! systemctl enable --now "$UNIT" >/dev/null 2>&1; then
         echo "Docker 启动失败：journalctl -u $UNIT -n 40 --no-pager" >&2
         exit 1
     fi
-    # socket 激活关掉，避免 off 之后又被人「碰」起来
-    systemctl disable --now "$SOCK" >/dev/null 2>&1 || true
     # 等 dockerd 真的能应答：dpanel 这类工具靠 docker info 判断，起早会报错
     i=0
     while [ "$i" -lt 30 ]; do
@@ -98,10 +103,15 @@ cmd_off() {
     # 先停服务再停 socket：反过来的话，停 socket 的一瞬间可能又触发一次启动
     systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
     systemctl disable --now "$SOCK" >/dev/null 2>&1 || true
+    # containerd 要跟着停，否则 docker 关着它还常驻 45MB 左右。
+    # 反方向不用管：docker.service 里有 Requires=containerd.service，
+    # 下次 docker-mode on 会自己把它拉起来（不需要它自启）。
+    systemctl disable --now containerd.service >/dev/null 2>&1 || true
     # 容器不响应 SIGTERM 时 dockerd 会被 SIGKILL，systemd 记一次 timeout；
     # 用户是主动关的，这条失败没有信息量，清掉免得 Cockpit 上一条红。
     systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
-    echo "Docker 已停止，并取消开机自启（断电重启后不会起来）"
+    systemctl reset-failed containerd.service >/dev/null 2>&1 || true
+    echo "Docker 已停止，并取消开机自启（断电重启后不会起来；containerd 也一起停了）"
 }
 
 case "${1:-status}" in

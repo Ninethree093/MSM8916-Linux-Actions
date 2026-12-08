@@ -2,8 +2,10 @@
 Description=Enable NAT/forwarding for WiFi hotspot clients
 # 必须排在 docker 之后：docker 会把 FORWARD 默认策略设成 DROP，
 # 我们要在它之后往链首插 ACCEPT，顺序反了规则会被覆盖。
-After=docker.service wifi-ap.service network-online.target
-Wants=network-online.target
+After=docker.service wifi-ap.service
+# 不要 After/Wants=network-online.target：这里只往 iptables 里插 NAT 规则，
+# 跟「有没有外网」无关。之前挂着它，会被 NetworkManager-wait-online 拖住 ——
+# 设备模式没有上游，nm-online 要等满一分钟才失败，热点客户端前一分多钟没网。
 
 [Service]
 Type=oneshot
