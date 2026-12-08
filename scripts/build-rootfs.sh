@@ -161,14 +161,17 @@ for f in \
   scripts/overlay/common/usr/local/sbin/resize-rootfs \
   scripts/overlay/common/usr/local/sbin/automount \
   scripts/overlay/common/usr/local/bin/svc \
-  scripts/overlay/common/usr/local/bin/fsearch; do
+  scripts/overlay/common/usr/local/bin/fsearch \
+  scripts/overlay/common/usr/local/bin/wifi-relay \
+  scripts/overlay/common/usr/local/sbin/wifi-relay-guard \
+  scripts/overlay/common/usr/local/sbin/led-wlan; do
     if [ ! -x "$REPO/$f" ]; then
         echo "::error::$f 在仓库里没有可执行位（应为 100755）"
         miss_x=$((miss_x+1))
     fi
 done
 [ "$miss_x" -eq 0 ] || { echo "::error::修法：git update-index --chmod=+x <文件> 后重新推送"; exit 1; }
-echo "  ✓ overlay 脚本都有 +x（$(echo 7) + automount/svc/fsearch)"
+echo "  ✓ overlay 的关键脚本都有 +x（13 个）"
 
 # 注意 mmdebstrap 的调用形式：mmdebstrap [选项] [SUITE [TARGET [MIRROR...]]]
 # mirror 是**位置参数**，没有 --mirror 这个选项（写成 --mirror 会报 Unknown option）。
@@ -666,6 +669,13 @@ systemctl enable usb-mode.service >/dev/null 2>&1 || true
 # （实机验证 NM 的 AP 激活在 wcn36xx 上必然 supplicant-timeout，而同样的配置
 #   手动 wpa_supplicant 能起来、电脑也能扫到 SSID）
 systemctl enable wifi-ap.service >/dev/null 2>&1 || true
+# 蓝灯 = 热点上有客户端在线。灯本身由 dts 定义（led_b，默认灭），
+# 这个单元只负责按 iw 的关联表点灯；没有这盏灯的机型上脚本会自己退出。
+systemctl enable led-wlan.service >/dev/null 2>&1 || true
+# 中继（热点 + 连上游）默认**不开**：要内核 AP+STA 并发跑通才算数，
+# 用 `wifi-relay set <ssid> <密码>` + `wifi-relay on` 手动开。
+# 配置文件里有明文密码，收紧到 600。
+chmod 600 /etc/wifi-relay.conf >/dev/null 2>&1 || true
 # hostapd 由 wifi-ap-setup 直接拉起（带自己的 -P pidfile 和配置），
 # 不用发行版那个 hostapd.service（它默认要求 /etc/hostapd/hostapd.conf）。
 systemctl disable hostapd.service >/dev/null 2>&1 || true

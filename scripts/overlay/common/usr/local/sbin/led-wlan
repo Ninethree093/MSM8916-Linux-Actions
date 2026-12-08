@@ -1,0 +1,77 @@
+#!/bin/sh
+# led-wlan —— 蓝灯表示「热点上现在有客户端」
+#
+# 板上三颗灯：led_r（tlmm 8，红灯，电源指示，dts 里 default-state = on）、
+#             led_g（tlmm 6，绿灯，暂时不用）、
+#             led_b（tlmm 7，蓝灯，由本脚本接管）。
+# 蓝灯在 dts 里本来就是 default-state = "off"，所以设备树不用改：
+# 开机灭灯，之后全看这个脚本。
+#
+# 为什么不用内核的 ledtrig-netdev：
+#   netdev 触发器数的是接口收发包，热点没客户端时也会有广播/组播流量，
+#   灯会一直亮着，等于没有指示作用。这里直接数「关联的站」。
+#
+# 为什么用 iw station dump 而不是 hostapd_cli：
+#   hostapd_cli 要配 ctrl_interface，而且 hostapd 挂了/退回 wpa_supplicant 兜底
+#   路径时就没人应答；iw 只看驱动侧的关联表，两条路径都管用。
+#
+# 找不到蓝灯就一直静默（换机型、dts 没这盏灯时不该报错，也不该刷日志）。
+set -u
+
+IF=${LED_IF:-wlan0}
+# 3 秒一次：iw 每次都要 fork 一个进程，2 秒太勤；5 秒以上点灯又显得迟钝。
+# 464MB 的机器上这点开销可以忽略，但要能调。
+TICK=${LED_TICK:-3}
+
+lw_find_led() {
+    for d in /sys/class/leds/*; do
+        [ -e "$d/brightness" ] || continue
+        case "${d##*/}" in
+            *blue*) printf '%s' "$d"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
+lw_clients() {
+    iw dev "$IF" station dump 2>/dev/null | grep -c '^Station' || true
+}
+
+# 灯可能比服务晚出现（驱动是模块，wcn36xx 要等 wcnss 固件加载完）。
+# 最多等 60 秒，等不到就干净退出 —— 别用 Restart=always 空转。
+LED=
+i=0
+while [ "$i" -lt 60 ]; do
+    if LED=$(lw_find_led); then break; fi
+    LED=
+    sleep 1
+    i=$((i+1))
+done
+if [ -z "$LED" ]; then
+    echo "没找到蓝灯（/sys/class/leds 里没有 blue*），不启动指示灯"
+    exit 0
+fi
+
+# 有的 dts 会给灯挂 trigger，挂上之后 brightness 写了也会被覆盖回去
+printf 'none\n' > "$LED/trigger" 2>/dev/null || true
+
+state=-1
+trap '[ "$state" = 1 ] && printf "0\n" > "$LED/brightness" 2>/dev/null; exit 0' INT TERM
+
+while :; do
+    if [ ! -e "/sys/class/net/$IF" ]; then
+        sleep "$TICK"
+        continue
+    fi
+    n=$(lw_clients)
+    case "$n" in
+        '' | *[!0-9]*) n=0 ;;
+    esac
+    if [ "$n" -gt 0 ]; then want=1; else want=0; fi
+    if [ "$want" != "$state" ]; then
+        if printf '%s\n' "$want" > "$LED/brightness" 2>/dev/null; then
+            state=$want
+        fi
+    fi
+    sleep "$TICK"
+done

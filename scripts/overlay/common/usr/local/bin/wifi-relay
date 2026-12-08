@@ -1,0 +1,147 @@
+#!/bin/sh
+# wifi-relay —— 热点照常开着，同时把上游路由器连上（AP + STA 并发）
+#
+#   wifi-relay set <ssid> <密码>   记下上游路由器
+#   wifi-relay on                  开中继（守护进程：上游断了自动重试，热点不受影响）
+#   wifi-relay off                 关中继，回到纯热点
+#   wifi-relay status              看热点 / 上游 / 地址 / 路由
+#
+# 前提：内核要支持「1 个 STA + 1 个 AP 同信道」的接口组合（本项目内核补丁 0003）。
+# 驱动不支持时 on 会直接拒绝并说明原因，不会去动已经在跑的热点。
+set -u
+
+CONF=/etc/wifi-relay.conf
+SVC=wifi-relay.service
+PROFILE=wifi-relay
+AP_IF=wlan0
+STA_IF=wlan1
+
+SSID=
+if [ -r "$CONF" ]; then
+    . "$CONF"
+fi
+
+wr_ap_ssid() {
+    iw dev "$AP_IF" info 2>/dev/null | awk '/ssid/{print $2; exit}'
+}
+
+wr_ap_channel() {
+    iw dev "$AP_IF" info 2>/dev/null | awk '/channel/{print $2; exit}'
+}
+
+wr_sta_state() {
+    nmcli -g GENERAL.STATE device show "$STA_IF" 2>/dev/null
+}
+
+wr_sta_ip() {
+    ip -4 -br addr show "$STA_IF" 2>/dev/null | awk '{print $3}'
+}
+
+wr_show() {
+    printf '热点 wifi-ap     : %s' "$(systemctl is-active wifi-ap.service 2>/dev/null || echo unknown)"
+    s=$(wr_ap_ssid)
+    c=$(wr_ap_channel)
+    [ -n "$s" ] && printf '  ssid=%s 信道=%s' "$s" "${c:-?}"
+    echo
+    printf '中继守护         : %s\n' "$(systemctl is-active wifi-relay.service 2>/dev/null || echo unknown)"
+    if [ -z "${SSID:-}" ]; then
+        echo "上游路由器       : 未配置（wifi-relay set <ssid> <密码>）"
+        return 0
+    fi
+    echo "上游路由器       : $SSID"
+    if [ -e "/sys/class/net/$STA_IF" ]; then
+        st=$(wr_sta_state)
+        case "$st" in
+            100*) echo "上游连接         : 已连接 地址=$(wr_sta_ip)" ;;
+            *)    echo "上游连接         : 未连接（$st）" ;;
+        esac
+        lk=$(iw dev "$STA_IF" link 2>/dev/null | awk '/signal|bitrate/{printf "%s ", $0}')
+        [ -n "$lk" ] && echo "                   $lk"
+    else
+        echo "上游连接         : 接口 $STA_IF 还没建（守护没跑？）"
+    fi
+    echo "默认路由         : $(ip route show default 2>/dev/null | head -1)"
+}
+
+wr_set() {
+    [ $# -ge 2 ] || { echo "用法: wifi-relay set <SSID> <密码>" >&2; exit 1; }
+    ssid=$1
+    psk=$2
+    case "$ssid$psk" in
+        *\'* | *\\*)
+            echo "SSID / 密码里不能有单引号或反斜杠" >&2
+            exit 1 ;;
+    esac
+    [ -f "$CONF" ] || { echo "缺少 $CONF" >&2; exit 1; }
+    # 值用单引号包起来写进配置文件：守护是 `. $CONF` 读它的，双引号里的 $ 和
+    # 反引号会被当成变量展开（密码里有 $ 就直接坏了）。用 awk 而不是 sed，
+    # 免得值里的 & 被 sed 替换成「整个匹配」。
+    awk -v s="$ssid" -v p="$psk" '
+        /^SSID=/ {print "SSID=\047" s "\047"; next}
+        /^PSK=/  {print "PSK=\047" p "\047"; next}
+        {print}
+    ' "$CONF" > "$CONF.new" || { rm -f "$CONF.new"; exit 1; }
+    mv -f "$CONF.new" "$CONF" || exit 1
+    chmod 600 "$CONF"
+    echo "已保存上游：$ssid"
+    echo "开中继：wifi-relay on"
+}
+
+wr_on() {
+    [ -n "${SSID:-}" ] && [ -n "${PSK:-}" ] || {
+        echo "还没配置上游路由器。先执行：" >&2
+        echo "    wifi-relay set <家里的WiFi名称> <密码>" >&2
+        exit 1
+    }
+
+    # 驱动必须先宣告支持 STA+AP 并发，否则建 wlan1 会失败。提前查清楚，
+    # 免得用户以为「开成功了」结果只有热点。
+    phy=$(iw dev "$AP_IF" info 2>/dev/null | awk '/wiphy/{print "phy" $2; exit}')
+    if [ -z "$phy" ]; then
+        echo "$AP_IF 不存在（WiFi 驱动没起来）" >&2
+        exit 1
+    fi
+    if ! iw phy "$phy" info 2>/dev/null | grep -q 'valid interface combinations'; then
+        echo "当前内核没有宣告接口组合（AP+STA 并发），不能做中继。" >&2
+        echo "本项目内核补丁 0002/0003 应该带上这个能力，请确认刷的是本项目的镜像。" >&2
+        exit 1
+    fi
+
+    systemctl enable --now "$SVC" || exit 1
+    sleep 6
+
+    wr_show
+    echo
+    echo "说明：内核同一时刻只允许一个信道，上游在别的信道时守护会把热点搬过去，"
+    echo "      客户端会掉一次线；拔电重启后热点回到配置里的信道。"
+}
+
+wr_off() {
+    systemctl disable --now "$SVC" >/dev/null 2>&1 || true
+    wr_cleanup
+    echo "中继已关，回到纯热点"
+    wr_show
+}
+
+wr_cleanup() {
+    nmcli connection down "$PROFILE" >/dev/null 2>&1 || true
+    nmcli connection delete "$PROFILE" >/dev/null 2>&1 || true
+    iw dev "$STA_IF" del >/dev/null 2>&1 || true
+    if [ -f /run/wifi-ap-channel ]; then
+        rm -f /run/wifi-ap-channel
+        systemctl restart wifi-ap.service >/dev/null 2>&1 || true
+    fi
+}
+
+case "${1:-status}" in
+    set)    shift; wr_set "$@" ;;
+    on)     wr_on ;;
+    off)    wr_off ;;
+    status) wr_show ;;
+    cleanup) wr_cleanup ;;
+    -h | --help | help)
+        sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)
+        echo "用法: wifi-relay [set <ssid> <密码> | on | off | status]" >&2
+        exit 1 ;;
+esac

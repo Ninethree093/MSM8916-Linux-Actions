@@ -9,6 +9,7 @@
 #   wifi-mode            看当前状态
 #   wifi-mode ap         开热点（192.168.101.1，ssid 见 ap.conf）
 #   wifi-mode client     切客户端，之后可以用 nmtui 连 WiFi
+#   wifi-mode relay      热点照开，同时连上游路由器（转给 wifi-relay）
 
 set -eu
 IF=wlan0
@@ -24,6 +25,13 @@ show() {
         echo "IPv4           : $a"
     done
     echo "dnsmasq(热点)  : $(pgrep -F /run/dnsmasq-wlan.pid >/dev/null 2>&1 && echo 运行中 || echo 未运行)"
+    echo "中继(上游)     : $(systemctl is-active wifi-relay.service 2>/dev/null || echo inactive)"
+    # 蓝灯 = 热点上有客户端在线（led-wlan.service）
+    if [ -e /sys/class/leds ]; then
+        for d in /sys/class/leds/*blue*; do
+            [ -e "$d/brightness" ] && echo "蓝灯(客户端)   : $([ "$(cat "$d/brightness" 2>/dev/null)" = 1 ] && echo 亮 || echo 灭)"
+        done
+    fi
 }
 
 case "${1:-}" in
@@ -34,6 +42,9 @@ case "${1:-}" in
         show
         ;;
     client)
+        # 中继模式下守护会一直把热点拉回来，切客户端前必须先停它，
+        # 否则两边互相打架（热点刚停就被拉起来）。
+        systemctl stop wifi-relay.service 2>/dev/null || true
         systemctl stop wifi-ap.service 2>/dev/null || true
         pkill -F /run/dnsmasq-wlan.pid 2>/dev/null || true
         pkill -F /run/hostapd-wlan.pid 2>/dev/null || true
@@ -49,8 +60,14 @@ case "${1:-}" in
         echo "    nmtui            # 选 Activate a connection 连 WiFi"
         echo "    nmcli device wifi list"
         ;;
+    relay)
+        # 热点保持不动，另外建一个接口连上游。具体逻辑在 wifi-relay 里，
+        # 这里只是让「WiFi 模式」只有一个入口。
+        shift
+        exec /usr/local/bin/wifi-relay "${1:-on}"
+        ;;
     *)
-        echo "用法: wifi-mode [ap|client|status]" >&2
+        echo "用法: wifi-mode [ap|client|relay|status]" >&2
         exit 1
         ;;
 esac

@@ -118,6 +118,7 @@ wol add nas AA:BB:CC:DD:EE:FF   # 保存唤醒目标；wol nas 发包
 fw status / on / keep / off     # 可选防火墙，默认关，90 秒不 keep 自动回滚
 usb-mode host / device          # 切主机 / 回设备模式
 wifi-mode ap / client           # 开热点 / 关热点改用 nmtui 连路由器
+wifi-relay set / on / off       # 热点照开，同时连上游路由器
 msm8916-backup / -restore       # 重刷前后搬状态
 msm8916-help                    # 设备内使用说明
 ```
@@ -150,8 +151,24 @@ systemctl restart wifi-ap
 wifi-mode client                   # 关热点，改用 nmtui 连路由器
 ```
 
+蓝灯表示热点上有没有客户端：有客户端亮，没有就灭（红灯是电源心跳，绿灯不用）。
+
 实测下行 24-35 Mbps、上行 48-59 Mbps（单次测速波动较大，同一手机同一位置）。
 链路本身到 MCS7 / 72 Mbps。40MHz 用不了，别加 `ht_capab=[HT40-]`。
+
+**中继：热点照开，同时连上游路由器**。热点仍是 `wlan0`，另建 `wlan1` 连家里的路由器，
+客户端连热点就能借路由器上网。上游断了会自动重连，热点全程不受影响。
+
+```sh
+wifi-relay set <家里的WiFi名称> <密码>
+wifi-relay on
+wifi-relay status                  # 热点 / 上游 / 地址 / 默认路由
+wifi-relay off                     # 回到纯热点
+```
+
+同一个网卡同一时刻只能待在一个信道，所以热点会自动跟着上游换信道（客户端会掉一次线，
+自动重连）。`wifi-relay on` 会先确认内核支持 AP+STA 并发，不支持就直接拒绝并说明原因，
+不会去动正在跑的热点。
 
 ## 外接存储
 
@@ -245,6 +262,7 @@ dts + 补丁 + 构建脚本」的哈希做 `actions/cache`，输入没变就**�
 ## 已知限制
 
 - **WiFi 下行 24-35 Mbps、上行 48-59 Mbps**：AP 模式没有发送帧聚合，要跑满用 USB 网卡
+- **中继只能同信道**：一块网卡同一时刻只在一个信道，上游换信道时热点得跟着搬（客户端掉一次线）
 - **4G 用不了**：本机 aboot 屏蔽了 modem；换未屏蔽机型 + 自备基带固件，步骤见「4G / 插卡」
 - **USB 取电**：拔掉即断电，无电池，不能被 WOL 唤醒
 - **内存 464MB**：qBittorrent、FileBrowser、mihomo 别长期同时开

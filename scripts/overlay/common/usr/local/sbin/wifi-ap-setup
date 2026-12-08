@@ -19,6 +19,22 @@ FALLBACK=/etc/wpa_supplicant/ap.conf
 [ -e "/sys/class/net/$IF" ] || { echo "没有 $IF（WiFi 驱动没起来）"; exit 0; }
 [ -f "$CONF" ] || { echo "缺少 $CONF"; exit 1; }
 
+# 信道可以临时覆盖：/run/wifi-ap-channel 里有一行数字就用它。
+# 为什么需要：内核同一时刻只允许一个信道（wcn36xx 的并发组合是
+# num_different_channels=1），所以「热点 + 连上游」必须同信道。中继守护
+# 会把这个文件写好再重启本服务，让热点跟着上游换信道。
+# **不改 /etc/hostapd/wlan-ap.conf** —— 那是用户的配置；/run 下的东西
+# 重启就没了，所以拔电后自动回到配置里的信道。
+CONF_USE="$CONF"
+if [ -r /run/wifi-ap-channel ]; then
+    ch=$(head -1 /run/wifi-ap-channel 2>/dev/null | tr -cd '0-9')
+    if [ -n "$ch" ]; then
+        CONF_USE=/run/hostapd-wlan-gen.conf
+        sed "s/^channel=.*/channel=$ch/" "$CONF" > "$CONF_USE" 2>/dev/null || CONF_USE="$CONF"
+        echo "热点信道按中继要求临时改为 $ch"
+    fi
+fi
+
 # 让 NM 别碰这个接口，否则它会一直尝试把它当 STA 连出去
 nmcli device set "$IF" managed no 2>/dev/null || true
 
@@ -41,7 +57,7 @@ started=0
 HPLOG=/run/hostapd-wlan.log
 : > "$HPLOG" 2>/dev/null || HPLOG=/dev/null
 
-if hostapd -B -P /run/hostapd-wlan.pid "$CONF" >>"$HPLOG" 2>&1; then
+if hostapd -B -P /run/hostapd-wlan.pid "$CONF_USE" >>"$HPLOG" 2>&1; then
     # 不能固定 sleep 几秒就下结论：配置里有 country_code 时，hostapd 会停在
     # COUNTRY_UPDATE 等监管域更新（本机 regulatory.db 签名过不了，要等通道
     # 列表超时，约 10 秒），此期间 AP 还没起来。固定 sleep 3 会把它误判成

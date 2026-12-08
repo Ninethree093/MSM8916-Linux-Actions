@@ -1,0 +1,219 @@
+#!/bin/sh
+# wifi-relay-guard —— 中继模式的守护进程：热点永远优先，上游连不上也不许倒下
+#
+# 做的事（每 PROBE 秒一轮）：
+#   1. 热点活着吗？不活就重启 wifi-ap（最多 120 秒一次，避免来回重启）
+#   2. 上游接口 wlan1 在吗？不在就建（iw phy ... interface add）
+#   3. 上游连上了吗？没连上就让 NetworkManager 连一次，失败计数 +1
+#   4. 上游一直连不上：如果原因像是「信道不同」，把热点搬到上游的信道再试；
+#      否则退避等待，热点照常给客户端用（回退纯热点）
+#
+# 为什么用 NetworkManager 连上游、而不是自己起 wpa_supplicant：
+#   自己起 supplicant 拿不到地址 —— 镜像里没有 dhclient / udhcpc，DHCP 和 DNS
+#   都得自己再写一套。NM 已经有这两样，只要给它一个 wifi 配置就行。
+#   热点（wlan0）仍然归 hostapd 管，NM 不碰它，两边互不干扰。
+#
+# 为什么单独建 wlan1：
+#   一个接口不能同时是 AP 和 STA。内核补丁（0003）让 wcn36xx 宣告支持
+#   「1 个 STA + 1 个 AP、同信道」的组合，所以再加一个 vif 就行。
+#   驱动不支持时（补丁没进内核 / 换了别的机型）本脚本只打日志，
+#   **不会**去动热点，最坏结果是「只有热点」，功能不受影响。
+set -u
+
+CONF=/etc/wifi-relay.conf
+RUN=/run/wifi-relay
+PROFILE=wifi-relay
+AP_IF=wlan0
+STA_IF=wlan1
+SSID=
+PSK=
+# 1 = 允许把热点搬到上游的信道（同信道是并发的前提）
+FOLLOW_CHANNEL=1
+# 每轮间隔（秒）与连续失败多少次后开始退避
+PROBE=20
+MAX_FAIL=3
+
+if [ -r "$CONF" ]; then
+    . "$CONF"
+fi
+
+mkdir -p "$RUN" 2>/dev/null || true
+
+gr_log() {
+    echo "[wifi-relay] $*"
+}
+
+# 距离某个标记文件被写过多少秒；文件不存在算「很久以前」
+gr_age() {
+    if [ -e "$1" ]; then
+        now=$(date +%s)
+        then_=$(stat -c %Y "$1" 2>/dev/null || echo 0)
+        echo $((now - then_))
+    else
+        echo 99999
+    fi
+}
+
+gr_ap_ok() {
+    systemctl is-active --quiet wifi-ap.service 2>/dev/null || return 1
+    iw dev "$AP_IF" info 2>/dev/null | grep -q 'ssid ' || return 1
+    return 0
+}
+
+gr_fix_ap() {
+    [ "$(gr_age "$RUN/last-ap-fix")" -lt 120 ] && return 0
+    : > "$RUN/last-ap-fix"
+    gr_log "热点不在了，重启 wifi-ap（只动热点，不影响上游连接状态）"
+    systemctl restart wifi-ap.service >/dev/null 2>&1 || true
+}
+
+gr_phy() {
+    iw dev "$AP_IF" info 2>/dev/null | awk '/wiphy/{print "phy" $2; exit}'
+}
+
+gr_sta_prepare() {
+    if [ -e "/sys/class/net/$STA_IF" ]; then
+        nmcli device set "$STA_IF" managed yes >/dev/null 2>&1 || true
+        return 0
+    fi
+    phy=$(gr_phy)
+    [ -n "$phy" ] || return 1
+    iw phy "$phy" interface add "$STA_IF" type managed >/dev/null 2>&1 || return 1
+    ip link set "$STA_IF" up >/dev/null 2>&1 || true
+    nmcli device set "$STA_IF" managed yes >/dev/null 2>&1 || true
+    gr_log "已建立上游接口 $STA_IF（$phy）"
+    # 等 NM 认出新设备再往下走：刚建好的 vif 立刻 nmcli connection up 会报
+    # device not found，这一轮就白试了。
+    i=0
+    while [ "$i" -lt 10 ]; do
+        nmcli -t -f DEVICE device status 2>/dev/null | grep -qx "$STA_IF" && break
+        sleep 1
+        i=$((i+1))
+    done
+    return 0
+}
+
+# NM 里的上游配置要和 /etc/wifi-relay.conf 保持一致：SSID 或密码改过就重建。
+# （只比对这两项，别的参数让用户自己改 —— 我们不去覆盖 ipv4.route-metric 之类的手工调整）
+gr_profile_sync() {
+    cur_ssid=$(nmcli -g 802-11-wireless.ssid connection show "$PROFILE" 2>/dev/null)
+    cur_psk=$(nmcli --show-secrets -g 802-11-wireless-security.psk connection show "$PROFILE" 2>/dev/null)
+    if [ "$cur_ssid" = "$SSID" ] && [ "$cur_psk" = "$PSK" ]; then
+        return 0
+    fi
+    if [ -n "$cur_ssid" ]; then
+        nmcli connection delete "$PROFILE" >/dev/null 2>&1 || true
+    fi
+    nmcli connection add type wifi con-name "$PROFILE" ifname "$STA_IF" ssid "$SSID" \
+        >/dev/null 2>&1 || return 1
+    # autoconnect-retries 2：让 NM 自己先试两次，剩下的交给本守护按 PROBE 节奏重试。
+    # route-metric 600：设备模式下 usb0（有线，100）仍是默认路由，别被上游抢走。
+    nmcli connection modify "$PROFILE" \
+        wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$PSK" \
+        connection.autoconnect yes connection.autoconnect-retries 2 \
+        ipv4.route-metric 600 >/dev/null 2>&1 || true
+    gr_log "已写入 NM 配置 $PROFILE（ssid=$SSID）"
+    return 0
+}
+
+gr_sta_up() {
+    st=$(nmcli -g GENERAL.STATE device show "$STA_IF" 2>/dev/null)
+    case "$st" in
+        100*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+gr_ap_channel() {
+    iw dev "$AP_IF" info 2>/dev/null | awk '/channel/{print $2; exit}'
+}
+
+# 上游这个 SSID 在哪个信道（从 NM 的扫描表里取；没扫到就空）
+gr_up_channel() {
+    nmcli -t -f SSID,CHAN device wifi list ifname "$STA_IF" 2>/dev/null |
+        awk -F: -v s="$SSID" '$1 == s {print $2; exit}'
+}
+
+# 上游和热点信道不一致时的补救：先把上游接口拆掉（换信道要在只有一个 vif 时做），
+# 写好 /run/wifi-ap-channel 让 wifi-ap-setup 用新信道起热点，再重建上游接口。
+# 热点起不来就回滚，保证不会「既没上游又没热点」。
+gr_follow_channel() {
+    up=$(gr_up_channel)
+    ap=$(gr_ap_channel)
+    [ -n "$up" ] && [ -n "$ap" ] || return 1
+    [ "$up" = "$ap" ] && return 1
+    [ "$(gr_age "$RUN/last-follow")" -lt 300 ] && return 1
+    : > "$RUN/last-follow"
+
+    gr_log "上游在信道 $up，热点在 $ap；同一时刻只允许一个信道，把热点搬过去"
+    nmcli connection down "$PROFILE" >/dev/null 2>&1 || true
+    iw dev "$STA_IF" del >/dev/null 2>&1 || true
+    echo "$up" > /run/wifi-ap-channel
+    systemctl restart wifi-ap.service >/dev/null 2>&1 || true
+
+    i=0
+    while [ "$i" -lt 30 ]; do
+        gr_ap_ok && break
+        sleep 1
+        i=$((i+1))
+    done
+    if gr_ap_ok; then
+        gr_log "热点已切到信道 $up（客户端会掉一次线，自动重连）"
+        return 0
+    fi
+    gr_log "换信道后热点没起来，回滚到配置里的信道"
+    rm -f /run/wifi-ap-channel
+    systemctl restart wifi-ap.service >/dev/null 2>&1 || true
+    return 1
+}
+
+gr_log "启动：热点 $AP_IF，上游 $STA_IF，ssid=${SSID:-（未配置）}"
+
+fails=0
+warned=0
+while :; do
+    gr_ap_ok || gr_fix_ap
+
+    if [ -z "$SSID" ] || [ -z "$PSK" ]; then
+        if [ "$warned" -eq 0 ]; then
+            gr_log "还没配置上游（wifi-relay set <ssid> <密码>），当前只跑热点"
+            warned=1
+        fi
+        sleep 60
+        continue
+    fi
+
+    if ! gr_sta_prepare; then
+        gr_log "驱动建不出第二个接口（AP+STA 并发补丁没生效？），继续只跑热点"
+        sleep 120
+        continue
+    fi
+
+    gr_profile_sync || gr_log "写 NM 配置失败，下一轮再试"
+
+    if gr_sta_up; then
+        fails=0
+    else
+        gr_log "上游未连接，第 $((fails + 1)) 次尝试"
+        nmcli connection up "$PROFILE" ifname "$STA_IF" >/dev/null 2>&1 || true
+        sleep 8
+        if gr_sta_up; then
+            fails=0
+            gr_log "上游已连上：$(iw dev "$STA_IF" link 2>/dev/null | awk '/SSID/{print $2}')"
+        else
+            fails=$((fails + 1))
+            if [ "$fails" -ge "$MAX_FAIL" ]; then
+                if [ "$FOLLOW_CHANNEL" = 1 ] && gr_follow_channel; then
+                    fails=0
+                    continue
+                fi
+                nap=$((PROBE * fails))
+                [ "$nap" -gt 300 ] && nap=300
+                gr_log "上游还是连不上，热点照常运行；${nap} 秒后再试"
+                sleep "$nap"
+            fi
+        fi
+    fi
+
+    sleep "$PROBE"
+done

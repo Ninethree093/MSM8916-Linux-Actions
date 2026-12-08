@@ -1,0 +1,18 @@
+[Unit]
+Description=WiFi relay: keep the hotspot while joining an upstream router
+Documentation=file:///usr/share/doc/msm8916/使用说明.md
+# 顺序：热点先起（wifi-ap），再让守护去建上游接口。
+# 用 Wants 不用 Requires：热点起不来时这个单元也别被判成失败。
+After=wifi-ap.service NetworkManager.service
+Wants=wifi-ap.service
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/wifi-relay-guard
+# 停服务时把 wlan1、NM 配置、临时信道一起收掉，否则下次开热点会带着
+# 一个空的第二接口，或者热点还停在别人家的信道上。
+ExecStopPost=-/usr/local/bin/wifi-relay cleanup
+Restart=on-failure
+RestartSec=20
+Nice=5
+[Install]
+WantedBy=multi-user.target
