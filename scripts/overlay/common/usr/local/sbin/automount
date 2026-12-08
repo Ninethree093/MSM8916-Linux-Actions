@@ -32,9 +32,26 @@ mounted_at() {
     awk -v d="$1" '$1==d {print $2; exit}' /proc/mounts 2>/dev/null
 }
 
+# 设备是不是写保护的（U 盘拨了写保护开关、SD 卡锁了、闪存控制器坏了都会置位）。
+#
+# 为什么非查不可：写保护的设备按 rw 挂载不会报错（内核照样让你挂），但之后**每一次
+# 写都失败**，块层于是不停给这个设备发 change uevent。实测一台：插着一个写保护的
+# 965MB U 盘，内核每秒发 55-60 个 change，systemd-udevd 跑到 100% CPU，两小时把 RSS
+# 涨到 280MB，464MB 的机器直接被压进 swap（可用内存只剩 40MB，负载 3.6）。
+# 卸载后事件立刻归零。所以写保护的设备从一开始就按 ro 挂，别等它把系统拖死。
+dev_is_ro() {
+    n=$(basename "$1")
+    # 分区自己的 ro，以及父磁盘的 ro（/sys/class/block/sdb1 是符号链接，
+    # 所以 sdb1/.. 正好是磁盘节点）
+    for f in "/sys/class/block/$n/ro" "/sys/class/block/$n/../ro"; do
+        [ -r "$f" ] || continue
+        [ "$(cat "$f" 2>/dev/null)" = 1 ] && return 0
+    done
+    return 1
+}
+
 # 标签 → 目录名。没有标签就用 UUID 前 8 位，再没有就用设备名。
-dev_name() {
-    lbl=$(blkid -s LABEL -o value "$1" 2>/dev/null || true)
+dev_name() {    lbl=$(blkid -s LABEL -o value "$1" 2>/dev/null || true)
     if [ -z "$lbl" ]; then
         u=$(blkid -s UUID -o value "$1" 2>/dev/null || true)
         lbl=${u%%-*}
@@ -71,11 +88,17 @@ fsck_repair() {
     return 0
 }
 
-# 按「带选项 → 不带选项 → 只读」的顺序试挂；成功置 mounted=1 并返回 0
+# 按「带选项 → 不带选项 → 只读」的顺序试挂；成功置 mounted=1 并返回 0。
+# FORCE_RO=1 时（设备本身写保护）不允许退回 rw：不带选项那次也要加 ro。
 try_mount() {
     if [ -n "$opts" ]; then
         # shellcheck disable=SC2086
-        mount $drv -o "$opts" "$DEV" "$mnt" 2>/dev/null && { mounted=1; return 0; }
+        mount $drv -o "$opts" "$DEV" "$mnt" 2>/dev/null && { mounted=1; [ "${FORCE_RO:-0}" = 1 ] && ro=1; return 0; }
+    fi
+    if [ "${FORCE_RO:-0}" = 1 ]; then
+        # shellcheck disable=SC2086
+        mount $drv -o ro "$DEV" "$mnt" 2>/dev/null && { mounted=1; ro=1; return 0; }
+        return 1
     fi
     # 回退一次不带选项（个别 fs 不认某个选项）
     # shellcheck disable=SC2086
@@ -134,8 +157,16 @@ do_add() {
     # 挂是能挂上但选项全部丢失（vfat 会变成 0755 + iso8859-1，中文乱码、非 root 写不了）。
     mounted=0
     ro=0
+    FORCE_RO=0
+    if dev_is_ro "$DEV"; then
+        FORCE_RO=1
+        # 写保护：从第一次就按 ro 挂，别让内核在后台反复写失败
+        opts="${opts:+$opts,}ro"
+        logger -t "$TAG" "$DEV 是写保护的，按只读挂载"
+    fi
     if ! try_mount; then
-        if fsck_repair && try_mount; then
+        # 写保护的设备跑 e2fsck 没意义（它要写），直接进 ro 兜底
+        if [ "$FORCE_RO" -eq 0 ] && fsck_repair && try_mount; then
             :
         else
             # ext 系最后再试只读 + 不加载 journal：断电过的 U 盘常报
@@ -154,7 +185,13 @@ do_add() {
         # 20 = 介质问题，不是 unit 的错：不留在 Cockpit 里当「启动失败」
         exit 20
     fi
-    [ "$ro" -eq 0 ] || logger -t "$TAG" "$DEV 以**只读**方式挂载（文件系统有错误，journal 未加载）"
+    if [ "$ro" -ne 0 ]; then
+        if [ "$FORCE_RO" -eq 1 ]; then
+            logger -t "$TAG" "$DEV 写保护，以**只读**方式挂载（摘掉写保护开关后重插可变回可写）"
+        else
+            logger -t "$TAG" "$DEV 以**只读**方式挂载（文件系统有错误，journal 未加载）"
+        fi
+    fi
 
     # 内核文件系统挂上来根目录一般是 0755 root，给 777 好让 fb/www-data 能写
     case "$fs" in

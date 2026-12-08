@@ -212,6 +212,8 @@ U 盘、移动硬盘、SD 卡插上自动挂，拔掉自动卸（需 `usb-mode h
 | `/srv/files/usb-<卷标>` | 同一份内容，dufs / Samba / FileBrowser 直接访问 |
 
 支持 vfat / exfat / NTFS / ext4 / xfs / btrfs / f2fs / iso9660，中文名正常。
+写保护的盘（开关拨到 lock、卡锁上）自动按只读挂载 —— 挂成可写会让内核不停给该设备
+发 uevent，udevd 跑满一个核、内存涨到几百兆。
 
 ## 4G / 插卡
 
