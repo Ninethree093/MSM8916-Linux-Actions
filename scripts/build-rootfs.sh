@@ -151,6 +151,7 @@ echo "  ✓ 包名全部存在"
 # 元凶是用 GitHub API 建 tree 时把 mode 统一写成了 100644。
 log "预检 overlay 脚本的可执行位"
 miss_x=0
+n_x=0
 for f in \
   scripts/overlay/common/usr/local/bin/usb-mode \
   scripts/overlay/common/usr/local/bin/wifi-mode \
@@ -166,13 +167,15 @@ for f in \
   scripts/overlay/common/usr/local/sbin/wifi-relay-guard \
   scripts/overlay/common/usr/local/bin/docker-mode \
   scripts/overlay/common/usr/local/sbin/led-wlan; do
+    n_x=$((n_x+1))
     if [ ! -x "$REPO/$f" ]; then
         echo "::error::$f 在仓库里没有可执行位（应为 100755）"
         miss_x=$((miss_x+1))
     fi
 done
 [ "$miss_x" -eq 0 ] || { echo "::error::修法：git update-index --chmod=+x <文件> 后重新推送"; exit 1; }
-echo "  ✓ overlay 的关键脚本都有 +x（13 个）"
+# 数字跟着清单走：以前这里写死「13 个」，加了脚本忘了改，日志就会说谎
+echo "  ✓ overlay 的关键脚本都有 +x（$n_x 个）"
 
 # 注意 mmdebstrap 的调用形式：mmdebstrap [选项] [SUITE [TARGET [MIRROR...]]]
 # mirror 是**位置参数**，没有 --mirror 这个选项（写成 --mirror 会报 Unknown option）。
