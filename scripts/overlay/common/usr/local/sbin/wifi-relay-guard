@@ -71,17 +71,59 @@ gr_phy() {
     iw dev "$AP_IF" info 2>/dev/null | awk '/wiphy/{print "phy" $2; exit}'
 }
 
+# 第二个接口的 MAC 必须和 wlan0 不同。
+# 实测（jz02v10 + #20 镜像）：wcn36xx 给新建的 vif 分配的是**和 wlan0 完全一样**
+# 的地址，`ip link set wlan1 up` 直接报 "RTNETLINK answers: Name not unique on
+# network"，接口起不来、自然也就连不上。所以建的时候就把最后一段 +1 传进去。
+# 回绕到 00 时再 +1 一次，避免出现 ...:00 这种看着像占位符的地址。
+gr_sta_mac() {
+    base=$(iw dev "$AP_IF" info 2>/dev/null | awk '/addr/{print $2; exit}')
+    case "$base" in
+        *:*) ;;
+        *) return 1 ;;
+    esac
+    last=$(printf '%s' "$base" | awk -F: '{print $NF}')
+    n=$(( (0x$last + 1) & 255 ))
+    [ "$n" -eq 0 ] && n=2
+    printf '%s:%02x' "${base%:*}" "$n"
+}
+
 gr_sta_prepare() {
     if [ -e "/sys/class/net/$STA_IF" ]; then
-        nmcli device set "$STA_IF" managed yes >/dev/null 2>&1 || true
-        return 0
+        # 残留的 vif 可能是上次异常退出留下的。要和 wlan0 撞 MAC 就没法用
+        # （起不来 → 永远连不上），删掉重建；否则直接复用。
+        amac=$(cat "/sys/class/net/$STA_IF/address" 2>/dev/null || echo "")
+        pmac=$(cat "/sys/class/net/$AP_IF/address" 2>/dev/null || echo "")
+        if [ -n "$amac" ] && [ "$amac" = "$pmac" ]; then
+            gr_log "$STA_IF 和 $AP_IF 同一个 MAC，删掉重建"
+            iw dev "$STA_IF" del >/dev/null 2>&1 || true
+        else
+            nmcli device set "$STA_IF" managed yes >/dev/null 2>&1 || true
+            ip link set "$STA_IF" up >/dev/null 2>&1 || true
+            return 0
+        fi
     fi
     phy=$(gr_phy)
     [ -n "$phy" ] || return 1
-    iw phy "$phy" interface add "$STA_IF" type managed >/dev/null 2>&1 || return 1
-    ip link set "$STA_IF" up >/dev/null 2>&1 || true
+    mac=$(gr_sta_mac 2>/dev/null || true)
+    if [ -n "$mac" ]; then
+        iw dev "$AP_IF" interface add "$STA_IF" type managed addr "$mac" >/dev/null 2>&1 ||
+            iw dev "$AP_IF" interface add "$STA_IF" type managed >/dev/null 2>&1 || return 1
+        # 退一步兜底：万一驱动没记住 addr，趁设备还没 up 手动改一次
+        cur=$(cat "/sys/class/net/$STA_IF/address" 2>/dev/null || echo "")
+        if [ -n "$cur" ] && [ "$cur" != "$mac" ]; then
+            ip link set "$STA_IF" address "$mac" >/dev/null 2>&1 || true
+        fi
+    else
+        iw dev "$AP_IF" interface add "$STA_IF" type managed >/dev/null 2>&1 || return 1
+    fi
+    if ! ip link set "$STA_IF" up >/dev/null 2>&1; then
+        gr_log "$STA_IF 起不来（MAC 和 wlan0 撞车？），删掉重来"
+        iw dev "$STA_IF" del >/dev/null 2>&1 || true
+        return 1
+    fi
     nmcli device set "$STA_IF" managed yes >/dev/null 2>&1 || true
-    gr_log "已建立上游接口 $STA_IF（$phy）"
+    gr_log "已建立上游接口 $STA_IF（$(cat "/sys/class/net/$STA_IF/address" 2>/dev/null)，$phy）"
     # 等 NM 认出新设备再往下走：刚建好的 vif 立刻 nmcli connection up 会报
     # device not found，这一轮就白试了。
     i=0

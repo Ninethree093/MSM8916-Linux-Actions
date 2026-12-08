@@ -37,13 +37,21 @@ wr_sta_ip() {
     ip -4 -br addr show "$STA_IF" 2>/dev/null | awk '{print $3}'
 }
 
+wr_svc() {
+    # systemctl is-active 对「没在跑」的单元会**同时**打印 inactive 并返回非 0，
+    # 写成 `$(... || echo unknown)` 就会输出两行（inactive + unknown）。
+    s=$(systemctl is-active "$1" 2>/dev/null)
+    [ -n "$s" ] || s=unknown
+    printf '%s' "$s"
+}
+
 wr_show() {
-    printf '热点 wifi-ap     : %s' "$(systemctl is-active wifi-ap.service 2>/dev/null || echo unknown)"
+    printf '热点 wifi-ap     : %s' "$(wr_svc wifi-ap.service)"
     s=$(wr_ap_ssid)
     c=$(wr_ap_channel)
     [ -n "$s" ] && printf '  ssid=%s 信道=%s' "$s" "${c:-?}"
     echo
-    printf '中继守护         : %s\n' "$(systemctl is-active wifi-relay.service 2>/dev/null || echo unknown)"
+    printf '中继守护         : %s\n' "$(wr_svc wifi-relay.service)"
     if [ -z "${SSID:-}" ]; then
         echo "上游路由器       : 未配置（wifi-relay set <ssid> <密码>）"
         return 0
@@ -52,7 +60,9 @@ wr_show() {
     if [ -e "/sys/class/net/$STA_IF" ]; then
         st=$(wr_sta_state)
         case "$st" in
-            100*) echo "上游连接         : 已连接 地址=$(wr_sta_ip)" ;;
+            100*) ip4=$(wr_sta_ip)
+                  [ -n "$ip4" ] || ip4="（等待 DHCP）"
+                  echo "上游连接         : 已连接 地址=$ip4" ;;
             *)    echo "上游连接         : 未连接（$st）" ;;
         esac
         lk=$(iw dev "$STA_IF" link 2>/dev/null | awk '/signal|bitrate/{printf "%s ", $0}')
@@ -60,7 +70,8 @@ wr_show() {
     else
         echo "上游连接         : 接口 $STA_IF 还没建（守护没跑？）"
     fi
-    echo "默认路由         : $(ip route show default 2>/dev/null | head -1)"
+    dr=$(ip route show default 2>/dev/null | head -1)
+    echo "默认路由         : ${dr:-无}"
 }
 
 wr_set() {

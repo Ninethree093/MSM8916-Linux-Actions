@@ -16,7 +16,9 @@ IF=wlan0
 CONF=/etc/hostapd/wlan-ap.conf
 
 show() {
-    echo "wifi-ap.service : $(systemctl is-active wifi-ap.service 2>/dev/null || echo unknown)"
+    # 注意别写 `$(systemctl is-active X || echo unknown)`：is-active 对没在跑的单元
+    # 会打印 inactive 并返回非 0，两段输出叠在一起就会多出一行。
+    echo "wifi-ap.service : $(systemctl is-active wifi-ap.service 2>/dev/null)"
     echo "NM 托管 $IF     : $(nmcli -g GENERAL.NM-MANAGED device show "$IF" 2>/dev/null || echo '?')"
     if iw dev "$IF" info >/dev/null 2>&1; then
         echo "接口状态       : $(iw dev "$IF" info | awk '/type/{t=$2} /ssid/{s=$2} END{printf "type=%s ssid=%s", t, (s?s:"-")}')"
@@ -25,7 +27,7 @@ show() {
         echo "IPv4           : $a"
     done
     echo "dnsmasq(热点)  : $(pgrep -F /run/dnsmasq-wlan.pid >/dev/null 2>&1 && echo 运行中 || echo 未运行)"
-    echo "中继(上游)     : $(systemctl is-active wifi-relay.service 2>/dev/null || echo inactive)"
+    echo "中继(上游)     : $(systemctl is-active wifi-relay.service 2>/dev/null)"
     # 蓝灯 = 热点上有客户端在线（led-wlan.service）
     if [ -e /sys/class/leds ]; then
         for d in /sys/class/leds/*blue*; do

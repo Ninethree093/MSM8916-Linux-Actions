@@ -24,6 +24,34 @@ bootstrap 的定制系统。
 跟随上游稳定版的更新由 `Update_upstream_release` 工作流负责：探测到新版且所有 apt
 源就绪后，自动改 `config/distros.conf`。
 
+## 支持的机型
+
+13 个机型共用 8 份设备树（同系列的几个型号硬件几乎一致，差异在 dts 里处理）。
+构建时在 Actions 里选机型；选 `all` 会把 13 个全编一遍（每个约 20MB 的 boot 镜像，
+rootfs 各机型共用一份参数，产物仍逐机型打包）。
+
+| 机型 | 厂商 / 型号 | 设备树 | 说明 |
+| --- | --- | --- | --- |
+| `ufi001c` | Zhihe UFI001C | `msm8916-thwc-ufi001c` | 社区最早的参考板，适配最充分 |
+| `ufi001b` | Zhihe UFI001B | `msm8916-thwc-ufi001b` | 与 UFI001C 同系列，LED 极性不同 |
+| `ufi003` | Zhihe UFI003 | `msm8916-thwc-ufi001c` | 复用 UFI001C 设备树 |
+| `ufi103s` | Zhihe UFI103S | `msm8916-thwc-ufi001c` | 复用 UFI001C 设备树 |
+| `qrzl903` | Zhihe QRZL903 | `msm8916-thwc-ufi001c` | 复用 UFI001C 设备树 |
+| `w001` | Zhihe W001 | `msm8916-thwc-ufi001c` | 复用 UFI001C 设备树 |
+| `jz02v10` | Zhihe JZ02V10 | `msm8916-thwc-jz02v10` | 本项目主力验证机型（本文档所有实测都在这台上） |
+| `uz801` | YiMing UZ801 | `msm8916-yiming-uz801v3` | 影响面最大的一类，V3.0 最稳 |
+| `mf32` | XinXun MF32 | `msm8916-ufi-mf32` | 独立 dts，带额外外设节点 |
+| `mf601` | BenTeng MF601 | `msm8916-ufi-mf601` | dts 自包含，无 include |
+| `wf2` | XinXun WF2 | `msm8916-xinxun-wf2` | 基于 mifi.dtsi |
+| `sp970v10` | GeXing SP970 V10 | `msm8916-gexing-sp970` | 与 V11 共用 dts |
+| `sp970v11` | GeXing SP970 V11 | `msm8916-gexing-sp970` | 与 V10 共用 dts，WiFi 芯片可能不同 |
+
+表在 `config/devices.conf`（工作流的下拉选项和 Release 说明都从它读），设备树在 `dts/`。
+新增机型：加一行 + 放一份 dts，不需要改构建脚本。
+
+除 `jz02v10` 外，其余机型都是「按同一套做法适配、未逐台实机验证」。硬件差异主要在
+LED / 按键 / SIM 卡槽的 GPIO，以及板载 WiFi 是 wcn3620 还是别的芯片。
+
 ## 刷机
 
 ### 全新设备：先解锁 fastboot
@@ -257,7 +285,7 @@ dts + 补丁 + 构建脚本」的哈希做 `actions/cache`，输入没变就**�
 
 `fn-knock` 的发布包按版本号缓存下载，不再每次重下几十 MB（实测省 60 秒上下）。
 
-13 个机型对应 8 份设备树，列表在 `config/devices.conf`，设备树在 `dts/`。
+机型与设备树的对应关系见上面「支持的机型」。
 
 ## 已知限制
 
