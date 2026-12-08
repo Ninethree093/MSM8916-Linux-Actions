@@ -77,8 +77,13 @@ jobs:
           file out/lk2nd.img | grep -q 'Android bootimg' \
             || { echo "::error::lk2nd.img 不是 Android boot image"; file out/lk2nd.img; exit 1; }
 
+          # 再补一份 1MB 的：aboot 分区就是 1MB，第三方那份「芷荷 aboot」也是 1MB。
+          # 只写 264KB 也能启动（ELF 自带长度，尾部旧数据不会被执行），但补零更省心。
+          cp out/aboot.bin out/aboot-1m.bin
+          truncate -s 1048576 out/aboot-1m.bin
+
           cd out
-          sha256sum aboot.bin lk2nd.img > sha256sums.txt
+          sha256sum aboot.bin aboot-1m.bin lk2nd.img > sha256sums.txt
           cat sha256sums.txt
           ls -l
 
