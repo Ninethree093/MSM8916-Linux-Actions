@@ -1,0 +1,115 @@
+#!/bin/sh
+# docker-mode —— 开 / 关 Docker，并把这个选择记住
+#
+# 为什么需要它：镜像里 Docker 是**默认关闭**的（464MB 内存，跑容器很吃紧）。
+# 开一次或关一次就行 —— 选择记在 systemd 的 enable 里，断电重启后保持上次的状态。
+#
+#   docker-mode           看状态
+#   docker-mode on        启动，并设为开机自启
+#   docker-mode off       停止，并取消开机自启
+#
+# 两个单元必须一起处理：
+#   docker.service   真正跑 dockerd 的那个
+#   docker.socket    socket 激活。留着它，被"关掉"的 docker 会在有人连
+#                    /var/run/docker.sock 时自己起来 —— Cockpit 的 Docker 页
+#                    点过「停止」又自己活过来，就是它干的。
+# dockerd 自己会监听 /run/docker.sock，所以 socket 激活一律关掉，不影响使用。
+set -eu
+
+UNIT=docker.service
+SOCK=docker.socket
+
+# systemctl is-active 对没在跑的单元会先打印 inactive、再返回 1。
+# 写成 $(... || echo unknown) 会把两段输出一起捕获（status 里凭空多一行），
+# 所以统一取一次再判空。
+act() {
+    # `s=$(...)` 的退出码就是里面那条命令的，is-active 对停止的单元返回 3；
+    # set -e 下这会当场退出，所以必须 || true。
+    s=$(systemctl is-active "$1" 2>/dev/null) || true
+    [ -n "${s:-}" ] || s=unknown
+    printf '%s' "$s"
+}
+en() {
+    s=$(systemctl is-enabled "$1" 2>/dev/null) || true
+    [ -n "${s:-}" ] || s=unknown
+    printf '%s' "$s"
+}
+zh_active() {
+    case "$1" in
+        active) echo "运行中" ;;
+        inactive) echo "已停止" ;;
+        failed) echo "失败（看 docker-mode 日志：journalctl -u docker）" ;;
+        *) echo "$1" ;;
+    esac
+}
+zh_enabled() {
+    case "$1" in
+        enabled) echo "会自启" ;;
+        disabled) echo "不自启" ;;
+        masked) echo "已屏蔽" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+show() {
+    a=$(act "$UNIT")
+    e=$(en "$UNIT")
+    sa=$(act "$SOCK")
+    se=$(en "$SOCK")
+    printf 'Docker 守护进程 : %s（%s）\n' "$(zh_active "$a")" "$(zh_enabled "$e")"
+    printf 'socket 激活     : %s（%s）\n' "$(zh_active "$sa")" "$(zh_enabled "$se")"
+    if [ "$e" = "enabled" ]; then
+        echo "断电/重启后    : 仍会启动"
+    else
+        echo "断电/重启后    : 不会启动（docker-mode on 才会开）"
+    fi
+    v=$(docker --version 2>/dev/null || echo "未安装")
+    printf '版本           : %s\n' "$v"
+    if [ "$a" = "active" ]; then
+        n=$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')
+        printf '运行中的容器   : %s\n' "$n"
+        printf '数据目录       : %s\n' "$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)"
+    fi
+}
+
+cmd_on() {
+    if ! systemctl enable --now "$UNIT" >/dev/null 2>&1; then
+        echo "Docker 启动失败：journalctl -u $UNIT -n 40 --no-pager" >&2
+        exit 1
+    fi
+    # socket 激活关掉，避免 off 之后又被人「碰」起来
+    systemctl disable --now "$SOCK" >/dev/null 2>&1 || true
+    # 等 dockerd 真的能应答：dpanel 这类工具靠 docker info 判断，起早会报错
+    i=0
+    while [ "$i" -lt 30 ]; do
+        docker info >/dev/null 2>&1 && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if ! docker info >/dev/null 2>&1; then
+        echo "docker 命令还连不上守护进程，看 journalctl -u $UNIT -n 40 --no-pager" >&2
+        exit 1
+    fi
+    echo "Docker 已启动，并设为开机自启（断电重启后仍会起来）"
+    echo "  容器面板：dpanel up（首次会拉镜像）"
+}
+
+cmd_off() {
+    # 先停服务再停 socket：反过来的话，停 socket 的一瞬间可能又触发一次启动
+    systemctl disable --now "$UNIT" >/dev/null 2>&1 || true
+    systemctl disable --now "$SOCK" >/dev/null 2>&1 || true
+    # 容器不响应 SIGTERM 时 dockerd 会被 SIGKILL，systemd 记一次 timeout；
+    # 用户是主动关的，这条失败没有信息量，清掉免得 Cockpit 上一条红。
+    systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
+    echo "Docker 已停止，并取消开机自启（断电重启后不会起来）"
+}
+
+case "${1:-status}" in
+    status | show | "") show ;;
+    on | start)  cmd_on; echo; show ;;
+    off | stop)  cmd_off; echo; show ;;
+    *)
+        echo "用法: docker-mode [on|off|status]" >&2
+        exit 1
+        ;;
+esac

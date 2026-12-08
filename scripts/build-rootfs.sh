@@ -164,6 +164,7 @@ for f in \
   scripts/overlay/common/usr/local/bin/fsearch \
   scripts/overlay/common/usr/local/bin/wifi-relay \
   scripts/overlay/common/usr/local/sbin/wifi-relay-guard \
+  scripts/overlay/common/usr/local/bin/docker-mode \
   scripts/overlay/common/usr/local/sbin/led-wlan; do
     if [ ! -x "$REPO/$f" ]; then
         echo "::error::$f 在仓库里没有可执行位（应为 100755）"
@@ -696,8 +697,14 @@ if [ -x /usr/sbin/iptables-legacy ]; then
 fi
 
 # Docker：docker.io 只提供 dockerd，CLI 在单独的 docker-cli 包里；
-# Debian 13 的 docker-compose 就是 v2（2.26.1）
-systemctl enable docker.service >/dev/null 2>&1 || true
+# Debian 13 的 docker-compose 就是 v2（2.26.1）。
+# **默认关闭**：装好但不自启 —— 464MB 内存跑容器很吃紧，多数人用不上。
+# 开：`docker-mode on`（enable + start，断电重启后仍然自启）
+# 关：`docker-mode off`（disable + stop，重启也不会起来）
+# 状态记在 systemd 的 enable 符号链接里，落在 /etc，重刷之前一直有效。
+# docker.socket 一并关掉：socket 激活会让「关掉」的 docker 在有人连
+# /var/run/docker.sock 时自己复活（Cockpit 的 Docker 页踩过这个坑）。
+systemctl disable docker.service docker.socket >/dev/null 2>&1 || true
 # Cockpit：Debian 下是 socket 激活；默认 9090 与 mihomo 的控制端口撞车，
 # 我们的 drop-in（cockpit.socket.d/10-port.conf）把它改到 90。
 systemctl enable cockpit.socket >/dev/null 2>&1 || true

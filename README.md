@@ -119,7 +119,7 @@ ssh root@192.168.100.1
 | mihomo | `:9090/ui`（代理 `7890`） | `svc up mihomo`，secret 在 `/etc/mihomo/config.yaml` |
 | Cloudflare Tunnel | 无面板 | `svc up cloudflared`，token 在 `/etc/cloudflared/tunnel.env` |
 | frpc | 无面板 | `svc up frpc`，配置 `/etc/frp/frpc.toml` |
-| Docker | `docker` / `docker compose` | 开机自启，日志单文件 10MB、最多 2 份 |
+| Docker | `docker` / `docker compose` | **默认关闭**，`docker-mode on` 打开（会设为自启），日志单文件 10MB、最多 2 份 |
 
 Cockpit 侧栏另有六页自写工具：应用、文件搜索、端口、Docker、温度、网络唤醒。
 
@@ -147,9 +147,25 @@ fw status / on / keep / off     # 可选防火墙，默认关，90 秒不 keep �
 usb-mode host / device          # 切主机 / 回设备模式
 wifi-mode ap / client           # 开热点 / 关热点改用 nmtui 连路由器
 wifi-relay set / on / off       # 热点照开，同时连上游路由器
+docker-mode on / off            # 开 / 关 Docker，选择会留到下次断电重启
 msm8916-backup / -restore       # 重刷前后搬状态
 msm8916-help                    # 设备内使用说明
 ```
+
+### Docker
+
+默认关闭（`docker.service` 和 `docker.socket` 都没自启）。开一次就一直记得：
+
+```sh
+docker-mode on        # 启动 + 开机自启；之后断电重启仍然起来
+docker-mode off       # 停止 + 取消自启；之后断电重启不会起来
+docker-mode           # 看状态（运行中？会自启？几个容器在跑）
+dpanel up             # 容器面板 :8807，需要 Docker 先开着
+```
+
+`docker-mode on` 会等 `docker info` 通了才返回，不用自己 sleep。之所以连 `docker.socket`
+一起关，是因为 socket 激活会让"已停止"的 docker 在有人访问 `/var/run/docker.sock`
+时自己复活 —— dockerd 本来就会监听那个 socket，关掉激活不影响任何用法。
 
 ## USB 主机模式
 
