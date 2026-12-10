@@ -698,13 +698,17 @@ systemctl enable hotspot-nat.service >/dev/null 2>&1 || true
 # fn-knock：安全网关（反代 + 认证 + WAF + 隧道），管理面板 7991，业务入口 7999
 # 按需求「默认不启动」：装好但不开机自启，用 `svc up fn-knock` 手动开。
 systemctl disable fn-knock.service >/dev/null 2>&1 || true
-# iptables 默认切到 legacy。实测在 6.18 内核上，nft 后端因为缺 nft_compat
-# 无法插入 MASQUERADE 规则（dockerd 直接起不来），legacy 走 ip_tables + xt_MASQUERADE
-# 一切正常。内核那边同时也补了 CONFIG_NFT_COMPAT，以后想切回 nft 也行。
-if [ -x /usr/sbin/iptables-legacy ]; then
-    update-alternatives --set iptables /usr/sbin/iptables-legacy >/dev/null 2>&1 || true
-    update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy >/dev/null 2>&1 || true
-    echo "  iptables → legacy"
+# iptables 用 **nft** 后端（两个发行版都显式设一遍，行为才确定）。
+# 原来切 legacy 是因为 6.18 内核缺 nft_compat、dockerd 插不进 MASQUERADE；
+# 内核后来补了 CONFIG_NFT_COMPAT，nft 已经能用。而 Ubuntu 26.04 带的
+# Docker 29 新增了「直连过滤」，要在 **raw 表**里插一条 DROP —— 我们的内核
+# 根本没编 CONFIG_IP_NF_RAW，legacy 后端会报 `can't initialize iptables
+# table 'raw'`：docker 自己看着是好的，`docker run` 却在建网络这一步失败。
+# nft 的 raw 表不需要那个模块（`nft list tables` 里有 table ip raw）。
+if [ -x /usr/sbin/iptables-nft ]; then
+    update-alternatives --set iptables /usr/sbin/iptables-nft >/dev/null 2>&1 || true
+    update-alternatives --set ip6tables /usr/sbin/ip6tables-nft >/dev/null 2>&1 || true
+    echo "  iptables → nft"
 fi
 
 # Docker：docker.io 只提供 dockerd，CLI 在单独的 docker-cli 包里；
